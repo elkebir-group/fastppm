@@ -59,7 +59,7 @@ namespace {
     double xlogy(double x, double y) { return x == 0.0 ? 0.0 : x * std::log(y); }
 
     // Binomial negative log-likelihood of the VAF p, +inf outside [0, 1].
-    double binomial_loss(double p, int v, int d) {
+    double binomial_loss(double p, double v, double d) {
         if (p < 0.0 || p > 1.0) return INF;
         return -xlogy(v, p) - xlogy(d - v, 1.0 - p);
     }
@@ -69,7 +69,7 @@ namespace {
     // Safeguarded Newton steps on the derivative, which is increasing on (0, 1),
     // started from `start` if it lies in (0, 1) (the previous iterate) and
     // otherwise from a root of the cubic (16) by Cardano's formula.
-    double binomial_prox(double r, double w, int v, int d, double start) {
+    double binomial_prox(double r, double w, double v, double d, double start) {
         if (d == 0) return std::clamp(w, 0.0, 1.0);
         if (v == 0 && d - r * w >= 0.0) return 0.0;
         if (v == d && r * (1.0 - w) - d <= 0.0) return 1.0;
@@ -92,11 +92,11 @@ namespace {
         {
             double x1 = -1, x2 = -1, x3 = -1;
             if (v > 0 && v < d) {
-                solve_cubic(-r, r * (1.0 + w), d - r * w, -static_cast<double>(v), x1, x2, x3);
+                solve_cubic(-r, r * (1.0 + w), d - r * w, -v, x1, x2, x3);
             } else if (v == 0) {
                 solve_quadratic(-r, r * (1.0 + w), d - r * w, x1, x2);
             } else {
-                solve_quadratic(r, -r * w, -static_cast<double>(d), x1, x2);
+                solve_quadratic(r, -r * w, -d, x1, x2);
             }
             for (double x : {x1, x2, x3}) {
                 if (x > 0.0 && x < 1.0) { p = x; break; }
@@ -142,7 +142,7 @@ static void binomial_prox_fast(int n, const double* r, const double* w, const do
 }
 
     // h_i(beta) = min over y in [0, c] of L_i(y) - beta y.
-    double h_snv(double beta, double c, int v, int d) {
+    double h_snv(double beta, double c, double v, double d) {
         double y;
         if (d == 0) {
             y = beta > 0.0 ? c : 0.0;
@@ -301,7 +301,8 @@ Result solve(const Instance& in, const Options& opt) {
         push_row(row);
     }
     std::vector<int> seg_start(ell + 1, n);
-    std::vector<double> mu;                       // mu_{s,(a,b)} in row order
+    std::vector<double> mu;                       // mu_{s,(a,b)} in row order, then the penalty targets
+    std::vector<double> pen_w;
     std::vector<double> chat_seg(ell, 0.0);
     for (int s = 0; s < ell; ++s) {
         std::map<State, double> calls;
@@ -323,6 +324,19 @@ Result solve(const Instance& in, const Options& opt) {
         }
         seg_start[s + 1] = E.rows;
     }
+    // Node-frequency penalty rows: the row e_v of E (f_v), loss w (f_v - t)^2, no constraint set
+    // (an unconstrained g in the y-update). Rows with w = 0 carry no loss and are dropped.
+    const int pen_start = E.rows;
+    for (auto& [v, t, w] : in.node_penalty) {
+        if (v < 0 || v >= k) throw std::invalid_argument("node_penalty: node out of range");
+        if (!(w >= 0.0) || !std::isfinite(w) || !std::isfinite(t)) throw std::invalid_argument("node_penalty: weight must be finite and nonnegative, target finite");
+        if (w == 0.0) continue;
+        std::fill(row.begin(), row.end(), 0.0);
+        row[v] = 1.0;
+        push_row(row);
+        mu.push_back(t);
+        pen_w.push_back(w);
+    }
     if (!in.mean_copy_number.empty()) chat_seg = in.mean_copy_number;
     std::vector<double> chat(n);
     for (int i = 0; i < n; ++i) {
@@ -332,7 +346,7 @@ Result solve(const Instance& in, const Options& opt) {
     const Sparse ET = E.transpose();
     const int rows = E.rows;
     // weight of the squared loss on each state row: w_s of its segment
-    std::vector<double> wrow(rows - n, 1.0);
+    std::vector<double> wrow(rows - n, 1.0);  // state rows, then penalty rows (their w_j)
     if (!in.segment_weight.empty()) {
         if (static_cast<int>(in.segment_weight.size()) != ell) throw std::invalid_argument("segment_weight must have one entry per segment");
         for (int s = 0; s < ell; ++s) {
@@ -340,6 +354,7 @@ Result solve(const Instance& in, const Options& opt) {
             for (int r = seg_start[s]; r < seg_start[s + 1]; ++r) wrow[r - n] = in.segment_weight[s];
         }
     }
+    for (size_t j = 0; j < pen_w.size(); ++j) wrow[pen_start - n + j] = pen_w[j];
 
     // Penalty per row of E: rho, or kappa times the curvature of the row's loss
     // (SNV i: d / (hat c^2 p (1 - p)) at p = (v + 1/2) / (d + 1); segment rows: 2).
@@ -351,7 +366,7 @@ Result solve(const Instance& in, const Options& opt) {
     std::vector<double> curv(rows);
     for (int i = 0; i < n; ++i) {
         double p = (in.variant[i] + 0.5) / (in.total[i] + 1.0);
-        curv[i] = std::max(in.total[i], 1) / (chat[i] * chat[i] * p * (1.0 - p));
+        curv[i] = (in.total[i] > 0.0 ? in.total[i] : 1.0) / (chat[i] * chat[i] * p * (1.0 - p));
     }
     for (int r = n; r < rows; ++r) curv[r] = 2.0 * wrow[r - n];
     double kappa = opt.kappa < 0.0 ? predicted_kappa(E, curv, row_abs, root) : opt.kappa;
@@ -417,6 +432,8 @@ Result solve(const Instance& in, const Options& opt) {
                 d += wrow[r - n] * (g - mu[r - n]) * (g - mu[r - n]) - beta[r] * g;
             }
         }
+        // penalty rows: min over y of w (y - t)^2 - beta y = -beta t - beta^2 / (4 w)
+        for (int r = pen_start; r < rows; ++r) d += -beta[r] * mu[r - n] - beta[r] * beta[r] / (4.0 * wrow[r - n]);
         ET.multiply(beta, psi);
         double best = INF;
         for (int v : preorder) {
@@ -565,6 +582,8 @@ Result solve(const Instance& in, const Options& opt) {
             project_simplex(w);
             for (int r = seg_start[s]; r < seg_start[s + 1]; ++r) yg[r] = w[r - seg_start[s]];
         }
+        // penalty rows: argmin w (y - t)^2 + rho/2 (y - z)^2
+        for (int r = pen_start; r < rows; ++r) yg[r] = (2.0 * wrow[r - n] * mu[r - n] + rho[r] * z[r]) / (2.0 * wrow[r - n] + rho[r]);
         // over-relaxation: (y, g) is replaced by alpha (y, g) + (1 - alpha) E f in the f- and lambda-updates
         if (opt.alpha != 1.0) {
             for (int r = 0; r < rows; ++r) yg[r] = opt.alpha * yg[r] + (1.0 - opt.alpha) * Ef[r];

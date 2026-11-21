@@ -20,13 +20,17 @@ namespace CopyNumberADMM {
         std::vector<std::vector<State>> states;        // states[s][v] = (a(v,s), b(v,s))
         std::vector<std::vector<int>> multiplicity;    // multiplicity[i][v] = m(v,i)
         std::vector<int> segment;                      // seg(i)
-        std::vector<int> variant, total;               // v_i, d_i
+        std::vector<double> variant, total;            // v_i, d_i, real-valued reads with 0 <= v_i <= d_i
         // copy-number calls: per segment, (a, b, mu_{s,(a,b)}); states of C_s not listed get 0
         std::vector<std::vector<std::tuple<int, int, double>>> state_fractions;
         // hat c_s; if empty, hat c_s = sum over (a,b) of (a + b) mu_{s,(a,b)}
         std::vector<double> mean_copy_number;
         // w_s, the weight of the squared loss of segment s on the state fractions; if empty, w_s = 1
         std::vector<double> segment_weight;
+        // optional squared loss sum_j w_j (f_{v_j} - t_j)^2 on the frequencies of chosen nodes, listed as
+        // (v_j, t_j, w_j) with w_j >= 0 (same convention as the loss on state fractions: no factor 1/2).
+        // f_v is the row e_v of the event matrix E, so each entry is one more squared-loss row.
+        std::vector<std::tuple<int, double, double>> node_penalty;
     };
 
     struct Options {

@@ -262,8 +262,8 @@ py::dict regress_copy_number(
     const std::vector<std::vector<std::pair<int, int>>>& states,
     const py::array_t<int, py::array::c_style | py::array::forcecast>& multiplicity,
     const py::array_t<int, py::array::c_style | py::array::forcecast>& segment,
-    const py::array_t<int, py::array::c_style | py::array::forcecast>& variant,
-    const py::array_t<int, py::array::c_style | py::array::forcecast>& total,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& variant,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& total,
     const std::vector<std::vector<std::tuple<int, int, double>>>& state_fractions,
     const std::optional<std::vector<double>>& mean_copy_number,
     const std::optional<std::vector<double>>& segment_weight,
@@ -278,7 +278,8 @@ py::dict regress_copy_number(
     bool warm_prox,
     int anderson_memory,
     double anderson_reg,
-    const std::optional<std::vector<double>>& initial_usages
+    const std::optional<std::vector<double>>& initial_usages,
+    const std::vector<std::tuple<int, double, double>>& node_penalty
 ) {
     // SNV inputs are NumPy arrays (lists are converted): one copy instead of a conversion per element
     if (multiplicity.ndim() != 2 || multiplicity.shape(1) != static_cast<py::ssize_t>(parent.size()))
@@ -292,9 +293,17 @@ py::dict regress_copy_number(
     auto vec = [](const py::array_t<int, py::array::c_style | py::array::forcecast>& a) {
         return std::vector<int>(a.data(), a.data() + a.size());
     };
-    CopyNumberADMM::Instance instance{parent, states, mult, vec(segment), vec(variant), vec(total), state_fractions,
+    auto vecd = [](const py::array_t<double, py::array::c_style | py::array::forcecast>& a) {
+        return std::vector<double>(a.data(), a.data() + a.size());
+    };
+    std::vector<double> var = vecd(variant), tot = vecd(total);
+    for (py::ssize_t i = 0; i < n; ++i) {
+        if (!(var[i] >= 0.0 && var[i] <= tot[i]) || !std::isfinite(tot[i]))
+            throw std::invalid_argument("reads must satisfy 0 <= variant <= total (finite)");
+    }
+    CopyNumberADMM::Instance instance{parent, states, mult, vec(segment), var, tot, state_fractions,
                                       mean_copy_number.value_or(std::vector<double>()),
-                                      segment_weight.value_or(std::vector<double>())};
+                                      segment_weight.value_or(std::vector<double>()), node_penalty};
     CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, verbose, anderson_memory, anderson_reg, warm_prox, {}};
     if (initial_usages) options.initial_usages = *initial_usages;
     CopyNumberADMM::Result r = CopyNumberADMM::solve(instance, options);
@@ -355,7 +364,11 @@ PYBIND11_MODULE(fastppm, m) {
 
     m.def(
         "regress_copy_number", &regress_copy_number,
-        "Copy-number-aware clonal regression (fastppm-CN): binomial loss on SNVs, squared loss on state fractions",
+        "Copy-number-aware clonal regression (fastppm-CN): binomial loss on SNVs, squared loss on state fractions.\n"
+        "variant and total are real-valued reads (0 <= variant <= total). node_penalty is an optional list of\n"
+        "(node, target, weight) with weight >= 0 adding sum_j weight_j (f_{node_j} - target_j)^2 to the loss, where\n"
+        "f_v is the frequency of node v; like the loss on state fractions (w_s (g - mu)^2), it has no factor 1/2.\n"
+        "The reported loss, lower bound and gap include it.",
         py::arg("parent"),
         py::arg("states"),
         py::arg("multiplicity"),
@@ -376,6 +389,7 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("warm_prox") = true,
         py::arg("anderson_memory") = 10,
         py::arg("anderson_reg") = 1e-10,
-        py::arg("initial_usages") = std::nullopt
+        py::arg("initial_usages") = std::nullopt,
+        py::arg("node_penalty") = std::vector<std::tuple<int, double, double>>()
     );
 }
