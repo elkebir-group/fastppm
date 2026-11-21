@@ -3,6 +3,7 @@
 #include "CloneTree.h"
 #include "Solvers/L2/Solver.h"
 #include "Solvers/CopyNumberADMM/Solver.h"
+#include "Solvers/CopyNumberADMM/Consensus.h"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -323,6 +324,118 @@ py::dict regress_copy_number(
     return result;
 }
 
+namespace {
+using IntArr = py::array_t<int, py::array::c_style | py::array::forcecast>;
+using DblArr = py::array_t<double, py::array::c_style | py::array::forcecast>;
+
+// An Instance from a dict with the keys of regress_copy_number: parent, states, multiplicity, segment,
+// variant, total, state_fractions, and optionally mean_copy_number, segment_weight.
+CopyNumberADMM::Instance instance_from_dict(const py::dict& d) {
+    auto parent = d["parent"].cast<std::vector<int>>();
+    auto multiplicity = d["multiplicity"].cast<IntArr>();
+    if (multiplicity.ndim() != 2 || multiplicity.shape(1) != static_cast<py::ssize_t>(parent.size()))
+        throw std::invalid_argument("multiplicity must be an array of shape (number of SNVs, number of clones)");
+    const py::ssize_t n = multiplicity.shape(0), k = multiplicity.shape(1);
+    auto segment = d["segment"].cast<IntArr>();
+    auto variant = d["variant"].cast<DblArr>();
+    auto total = d["total"].cast<DblArr>();
+    if (segment.size() != n || variant.size() != n || total.size() != n)
+        throw std::invalid_argument("segment, variant and total must have one entry per SNV");
+    std::vector<std::vector<int>> mult(n);
+    const int* m = multiplicity.data();
+    for (py::ssize_t i = 0; i < n; ++i) mult[i].assign(m + i * k, m + (i + 1) * k);
+    std::vector<double> var(variant.data(), variant.data() + n), tot(total.data(), total.data() + n);
+    for (py::ssize_t i = 0; i < n; ++i) {
+        if (!(var[i] >= 0.0 && var[i] <= tot[i]) || !std::isfinite(tot[i]))
+            throw std::invalid_argument("reads must satisfy 0 <= variant <= total (finite)");
+    }
+    CopyNumberADMM::Instance inst;
+    inst.parent = parent;
+    inst.states = d["states"].cast<std::vector<std::vector<std::pair<int, int>>>>();
+    inst.multiplicity = std::move(mult);
+    inst.segment = std::vector<int>(segment.data(), segment.data() + n);
+    inst.variant = std::move(var);
+    inst.total = std::move(tot);
+    inst.state_fractions = d["state_fractions"].cast<std::vector<std::vector<std::tuple<int, int, double>>>>();
+    if (d.contains("mean_copy_number") && !d["mean_copy_number"].is_none())
+        inst.mean_copy_number = d["mean_copy_number"].cast<std::vector<double>>();
+    if (d.contains("segment_weight") && !d["segment_weight"].is_none())
+        inst.segment_weight = d["segment_weight"].cast<std::vector<double>>();
+    return inst;
+}
+}
+
+py::dict regress_copy_number_consensus(
+    const std::vector<py::dict>& instances,
+    const std::vector<std::vector<int>>& node_of,
+    double rho,
+    const std::optional<std::vector<py::dict>>& init_instances,
+    const std::optional<std::vector<std::vector<std::vector<int>>>>& init_nodes,
+    const std::optional<std::vector<double>>& z0,
+    const std::optional<std::vector<std::vector<double>>>& u0,
+    const std::optional<std::vector<std::vector<double>>>& usages0,
+    double eps_abs,
+    double eps_rel,
+    int max_iter,
+    double eps_init,
+    double eps_decay,
+    double eps_floor,
+    double eps_ratio,
+    bool warm,
+    int threads,
+    double kappa,
+    int max_iterations,
+    int check_every,
+    int polish_steps,
+    double alpha,
+    bool warm_prox,
+    int anderson_memory,
+    double anderson_reg
+) {
+    CopyNumberADMM::ConsensusProblem pb;
+    for (const auto& d : instances) pb.instances.push_back(instance_from_dict(d));
+    pb.node_of = node_of;
+    if (init_instances) for (const auto& d : *init_instances) pb.init_instances.push_back(instance_from_dict(d));
+    if (init_nodes) pb.init_nodes = *init_nodes;
+    if (z0) pb.z0 = *z0;
+    if (u0) for (const auto& row : *u0) pb.u0.insert(pb.u0.end(), row.begin(), row.end());
+    if (usages0) pb.usages0 = *usages0;
+    CopyNumberADMM::ConsensusOptions o;
+    o.rho = rho; o.eps_abs = eps_abs; o.eps_rel = eps_rel; o.max_iter = max_iter;
+    o.eps_init = eps_init; o.eps_decay = eps_decay; o.eps_floor = eps_floor; o.eps_ratio = eps_ratio;
+    o.warm = warm; o.threads = threads;
+    o.inner.kappa = kappa; o.inner.max_iterations = max_iterations; o.inner.check_every = check_every;
+    o.inner.polish_steps = polish_steps; o.inner.alpha = alpha; o.inner.warm_prox = warm_prox;
+    o.inner.anderson_memory = anderson_memory; o.inner.anderson_reg = anderson_reg;
+    CopyNumberADMM::ConsensusResult r;
+    {
+        py::gil_scoped_release release;
+        r = CopyNumberADMM::solve_consensus(pb, o);
+    }
+    auto rows = [&](const std::vector<double>& x) {
+        std::vector<std::vector<double>> out(r.S);
+        for (int s = 0; s < r.S; ++s) out[s].assign(x.begin() + static_cast<size_t>(s) * r.K, x.begin() + static_cast<size_t>(s + 1) * r.K);
+        return out;
+    };
+    py::dict result;
+    result["z"] = r.z;
+    result["f_local"] = rows(r.f_local);
+    result["u"] = rows(r.u);
+    result["usages"] = r.usages;
+    result["frequencies"] = r.frequencies;
+    result["primal"] = r.primal;
+    result["dual"] = r.dual;
+    result["eps_pri"] = r.eps_pri;
+    result["eps_dual"] = r.eps_dual;
+    result["eps"] = r.eps;
+    result["iterations"] = r.iterations;
+    result["calls"] = r.calls;
+    result["inner_iterations"] = r.inner_iterations;
+    result["converged"] = r.converged;
+    result["runtime"] = r.runtime_ms;
+    return result;
+}
+
 PYBIND11_MODULE(fastppm, m) {
     m.doc() = "fastppm: fast perfect phylogeny mixture";
 
@@ -391,5 +504,40 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("anderson_reg") = 1e-10,
         py::arg("initial_usages") = std::nullopt,
         py::arg("node_penalty") = std::vector<std::tuple<int, double, double>>()
+    );
+
+    m.def(
+        "regress_copy_number_consensus", &regress_copy_number_consensus,
+        "Consensus ADMM over per-segment fastppm-CN solves for one sample (see Solvers/CopyNumberADMM/Consensus.h).\n"
+        "instances: one dict per segment with the keys parent, states, multiplicity, segment, variant, total,\n"
+        "state_fractions (optional mean_copy_number, segment_weight); node_of[s][c] is the node of cluster c in\n"
+        "segment s. init_instances/init_nodes: unpenalized instances for the initialization and, per segment and\n"
+        "cluster, the nodes whose frequencies sum to f_c (default: instances and node_of). z0 (K), u0 (S x K) and\n"
+        "usages0 (per segment) warm start; max_iter caps the outer iterations. Results do not depend on threads.",
+        py::arg("instances"),
+        py::arg("node_of"),
+        py::arg("rho"),
+        py::arg("init_instances") = std::nullopt,
+        py::arg("init_nodes") = std::nullopt,
+        py::arg("z0") = std::nullopt,
+        py::arg("u0") = std::nullopt,
+        py::arg("usages0") = std::nullopt,
+        py::arg("eps_abs") = 1e-6,
+        py::arg("eps_rel") = 1e-3,
+        py::arg("max_iter") = 500,
+        py::arg("eps_init") = 1.0,
+        py::arg("eps_decay") = 0.5,
+        py::arg("eps_floor") = 1e-3,
+        py::arg("eps_ratio") = 1e-3,
+        py::arg("warm") = true,
+        py::arg("threads") = 1,
+        py::arg("kappa") = -1.0,
+        py::arg("max_iterations") = 100000,
+        py::arg("check_every") = 10,
+        py::arg("polish_steps") = 1,
+        py::arg("alpha") = 1.6,
+        py::arg("warm_prox") = true,
+        py::arg("anderson_memory") = 10,
+        py::arg("anderson_reg") = 1e-10
     );
 }

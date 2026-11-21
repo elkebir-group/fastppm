@@ -11,8 +11,14 @@ add_library(fastppm-lib STATIC
     Solvers/PiecewiseLinear/Func.cpp
     Solvers/SeparableADMM/Solver.cpp
     Solvers/CopyNumberADMM/Solver.cpp
+    Solvers/CopyNumberADMM/Consensus.cpp
     Solvers/L2/Solver.cpp
 )
+
+find_package(OpenMP COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(fastppm-lib PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 # add libraries to the executable
 target_link_libraries(fastppm-lib PRIVATE
