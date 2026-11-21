@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -106,19 +107,33 @@ ConsensusResult solve_consensus(const ConsensusProblem& pb, const ConsensusOptio
     bool ok = false;
     int k = 0;
     std::vector<double> zprev(K), flz(static_cast<size_t>(S) * K);
+    // One prepared solver per segment for the penalized instance: the weights rho/2 are fixed (as is rho), so
+    // only the targets z_c - u_c^s change between outer iterations.
+    std::vector<std::unique_ptr<PreparedSolver>> prepared(S);
+    std::vector<double> seg_ms(S, 0.0);
+    if (opt.max_iter > 0) {
+        auto t_setup = std::chrono::high_resolution_clock::now();
+        parallel_segments(S, opt.threads, [&](int s) {
+            Instance inst = pb.instances[s];
+            inst.node_penalty.reserve(K);
+            for (int c = 0; c < K; ++c) inst.node_penalty.emplace_back(pb.node_of[s][c], 0.0, rho / 2.0);
+            prepared[s] = std::make_unique<PreparedSolver>(inst, opt.inner);
+        });
+        res.setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_setup).count();
+    }
     for (; k < opt.max_iter; ++k) {
         double eps = std::max(opt.eps_floor, opt.eps_init * std::pow(opt.eps_decay, k));
         if (k > 0) eps = std::max(opt.eps_floor, std::min(eps, opt.eps_ratio * rho * S * rnorm * rnorm));
         parallel_segments(S, opt.threads, [&](int s) {
-            Instance inst = pb.instances[s];
-            inst.node_penalty.reserve(K);
-            for (int c = 0; c < K; ++c) inst.node_penalty.emplace_back(pb.node_of[s][c], z[c] - u[at(s, c)], rho / 2.0);
+            std::vector<double> targets(K);
+            for (int c = 0; c < K; ++c) targets[c] = z[c] - u[at(s, c)];
             Options o = opt.inner;
             o.eps = eps;
             o.initial_usages.clear();
             if (opt.warm && !usages[s].empty()) o.initial_usages = usages[s];
-            Result r = solve(inst, o);
+            Result r = prepared[s]->run(targets, o);
             seg_iters[s] = r.iterations;
+            seg_ms[s] += r.runtime_ms;
             usages[s] = r.usages;
             freqs[s] = r.frequencies;
             for (int c = 0; c < K; ++c) fl[at(s, c)] = r.frequencies[pb.node_of[s][c]];
@@ -151,6 +166,7 @@ ConsensusResult solve_consensus(const ConsensusProblem& pb, const ConsensusOptio
         if (rnorm <= e_pri && snorm <= e_dual) { ok = true; ++k; break; }
     }
     res.iterations = k;
+    for (double x : seg_ms) res.run_ms += x;
     res.converged = ok;
     res.z = z;
     res.f_local = fl;

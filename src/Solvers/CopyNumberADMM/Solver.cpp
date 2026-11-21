@@ -263,26 +263,50 @@ static double predicted_kappa(const Sparse& E, const std::vector<double>& curv, 
 
 constexpr int kMaxAnderson = 32;
 
-Result solve(const Instance& in, const Options& opt) {
-    auto start = std::chrono::high_resolution_clock::now();
-    const int k = static_cast<int>(in.parent.size());
-    const int n = static_cast<int>(in.multiplicity.size());
-    const int ell = static_cast<int>(in.states.size());
+// Everything that depends only on the tree, the rows of E, the reads and the penalty weights.
+struct PreparedSolver::Impl {
+    int k = 0, n = 0, ell = 0, root = -1, rows = 0, pen_start = 0;
+    std::vector<int> parent, preorder, seg_start;
+    std::vector<double> variant, total;
+    Sparse E, ET;
+    std::vector<double> mu;        // mu_{s,(a,b)} in row order, then the penalty targets
+    std::vector<double> wrow;      // state rows, then penalty rows
+    std::vector<double> chat, rho, sigma, sqrt_sigma, sqrt_rho;
+    std::vector<double> prox_r, prox_v, prox_dv;
+    std::vector<int> pen_row;      // per entry of node_penalty: its row in mu (relative to n), or -1 if dropped
+    std::vector<double> init_targets;
+    double kappa = 0.0;
+    digraph<int> tree;
+    std::vector<int> vertex_map;
+    std::vector<std::vector<double>> target, weight;
+    std::unique_ptr<L2Solver::BasicSolver<double>> tsddp;
+    double setup_ms = 0.0;
 
-    int root = -1;
+    Impl(const Instance& in, const Options& opt);
+    Result run(const std::vector<double>& pen_targets, const Options& opt);
+};
+
+PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
+    auto start = std::chrono::high_resolution_clock::now();
+    k = static_cast<int>(in.parent.size());
+    n = static_cast<int>(in.multiplicity.size());
+    ell = static_cast<int>(in.states.size());
+    parent = in.parent;
+    variant = in.variant;
+    total = in.total;
+
     std::vector<std::vector<int>> children(k);
     for (int v = 0; v < k; ++v) {
         if (in.parent[v] < 0) root = v; else children[in.parent[v]].push_back(v);
     }
     if (root < 0) throw std::invalid_argument("no root");
-    std::vector<int> preorder{root};
+    preorder.push_back(root);
     for (size_t j = 0; j < preorder.size(); ++j) {
         for (int w : children[preorder[j]]) preorder.push_back(w);
     }
     if (static_cast<int>(preorder.size()) != k) throw std::invalid_argument("parent does not define a tree");
 
     // Event matrix E (Definition 2): SNV rows, then one row per (s, (a, b)).
-    Sparse E;
     E.cols = k;
     E.ptr.push_back(0);
     auto push_row = [&](const std::vector<double>& row) {
@@ -300,8 +324,7 @@ Result solve(const Instance& in, const Options& opt) {
         }
         push_row(row);
     }
-    std::vector<int> seg_start(ell + 1, n);
-    std::vector<double> mu;                       // mu_{s,(a,b)} in row order, then the penalty targets
+    seg_start.assign(ell + 1, n);
     std::vector<double> pen_w;
     std::vector<double> chat_seg(ell, 0.0);
     for (int s = 0; s < ell; ++s) {
@@ -326,11 +349,14 @@ Result solve(const Instance& in, const Options& opt) {
     }
     // Node-frequency penalty rows: the row e_v of E (f_v), loss w (f_v - t)^2, no constraint set
     // (an unconstrained g in the y-update). Rows with w = 0 carry no loss and are dropped.
-    const int pen_start = E.rows;
+    pen_start = E.rows;
     for (auto& [v, t, w] : in.node_penalty) {
+        pen_row.push_back(-1);
         if (v < 0 || v >= k) throw std::invalid_argument("node_penalty: node out of range");
         if (!(w >= 0.0) || !std::isfinite(w) || !std::isfinite(t)) throw std::invalid_argument("node_penalty: weight must be finite and nonnegative, target finite");
+        init_targets.push_back(t);
         if (w == 0.0) continue;
+        pen_row.back() = static_cast<int>(mu.size());
         std::fill(row.begin(), row.end(), 0.0);
         row[v] = 1.0;
         push_row(row);
@@ -338,15 +364,15 @@ Result solve(const Instance& in, const Options& opt) {
         pen_w.push_back(w);
     }
     if (!in.mean_copy_number.empty()) chat_seg = in.mean_copy_number;
-    std::vector<double> chat(n);
+    chat.resize(n);
     for (int i = 0; i < n; ++i) {
         chat[i] = chat_seg[in.segment[i]];
         if (!(chat[i] > 0.0)) throw std::invalid_argument("mean copy number of segment " + std::to_string(in.segment[i]) + " is not positive");
     }
-    const Sparse ET = E.transpose();
-    const int rows = E.rows;
+    ET = E.transpose();
+    rows = E.rows;
     // weight of the squared loss on each state row: w_s of its segment
-    std::vector<double> wrow(rows - n, 1.0);  // state rows, then penalty rows (their w_j)
+    wrow.assign(rows - n, 1.0);  // state rows, then penalty rows (their w_j)
     if (!in.segment_weight.empty()) {
         if (static_cast<int>(in.segment_weight.size()) != ell) throw std::invalid_argument("segment_weight must have one entry per segment");
         for (int s = 0; s < ell; ++s) {
@@ -363,7 +389,8 @@ Result solve(const Instance& in, const Options& opt) {
     // row): unclamped, such a row has curvature of order d^2, the largest rho and the damping
     // sigma of its clones follow it, and the penalty is not invariant to the scale of the reads.
     // A diagonal penalty R is ADMM on the rescaled constraint R^(1/2)(y, g) = R^(1/2) E f.
-    std::vector<double> row_abs(rows, 0.0), sigma(k, 0.0);
+    std::vector<double> row_abs(rows, 0.0);
+    sigma.assign(k, 0.0);
     for (int r = 0; r < rows; ++r) {
         for (int p = E.ptr[r]; p < E.ptr[r + 1]; ++p) row_abs[r] += std::abs(E.val[p]);
     }
@@ -375,8 +402,8 @@ Result solve(const Instance& in, const Options& opt) {
         curv[i] = (in.total[i] > 0.0 ? in.total[i] : 1.0) / (chat[i] * chat[i] * p * (1.0 - p));
     }
     for (int r = n; r < rows; ++r) curv[r] = 2.0 * wrow[r - n];
-    double kappa = opt.kappa < 0.0 ? predicted_kappa(E, curv, row_abs, root) : opt.kappa;
-    std::vector<double> rho(rows, opt.rho);
+    kappa = opt.kappa < 0.0 ? predicted_kappa(E, curv, row_abs, root) : opt.kappa;
+    rho.assign(rows, opt.rho);
     if (kappa > 0.0) {
         for (int r = 0; r < rows; ++r) rho[r] = kappa * curv[r];
     }
@@ -388,28 +415,48 @@ Result solve(const Instance& in, const Options& opt) {
     }
 
     // f-update (20) by TSDDP with weights sigma/2 and the root frequency fixed at 1.
-    digraph<int> tree;
-    std::vector<int> vertex_map(k);
+    vertex_map.assign(k, 0);
     for (int v = 0; v < k; ++v) vertex_map[v] = tree.add_vertex(v);
     for (int v = 0; v < k; ++v) {
         if (in.parent[v] >= 0) tree.add_edge(vertex_map[in.parent[v]], vertex_map[v]);
     }
-    std::vector<std::vector<double>> target(1, std::vector<double>(k, 0.0));
-    std::vector<std::vector<double>> weight(1, std::vector<double>(k));
+    target.assign(1, std::vector<double>(k, 0.0));
+    weight.assign(1, std::vector<double>(k));
     for (int v = 0; v < k; ++v) weight[0][v] = sigma[v] / 2.0;
-    L2Solver::BasicSolver<double> tsddp(tree, vertex_map, target, weight, root);
-    tsddp.set_fix_root_frequency(true);
-    tsddp.initialize();
+    tsddp = std::make_unique<L2Solver::BasicSolver<double>>(tree, vertex_map, target, weight, root);
+    tsddp->set_fix_root_frequency(true);
+    tsddp->initialize();
+
+    sqrt_sigma.resize(k);
+    sqrt_rho.resize(rows);
+    for (int v = 0; v < k; ++v) sqrt_sigma[v] = std::sqrt(sigma[v]);
+    for (int r = 0; r < rows; ++r) sqrt_rho[r] = std::sqrt(rho[r]);
+    prox_r.resize(n); prox_v.resize(n); prox_dv.resize(n);
+    for (int i = 0; i < n; ++i) {
+        prox_r[i] = rho[i] * chat[i] * chat[i];
+        prox_v[i] = variant[i];
+        prox_dv[i] = total[i] - variant[i];
+    }
+    setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
+}
+
+Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const Options& opt) {
+    auto start = std::chrono::high_resolution_clock::now();
+    if (pen_targets.size() != pen_row.size()) throw std::invalid_argument("one target per node_penalty entry is required");
+    for (size_t j = 0; j < pen_row.size(); ++j) {
+        if (!std::isfinite(pen_targets[j])) throw std::invalid_argument("node_penalty: weight must be finite and nonnegative, target finite");
+        if (pen_row[j] >= 0) mu[pen_row[j]] = pen_targets[j];
+    }
 
     auto f_from_u = [&](const std::vector<double>& u) {
         std::vector<double> f(u);
-        for (int j = k - 1; j > 0; --j) f[in.parent[preorder[j]]] += f[preorder[j]];
+        for (int j = k - 1; j > 0; --j) f[parent[preorder[j]]] += f[preorder[j]];
         return f;
     };
     auto u_from_f = [&](const std::vector<double>& f) {
         std::vector<double> u(f);
         for (int v = 0; v < k; ++v) {
-            if (in.parent[v] >= 0) u[in.parent[v]] -= f[v];
+            if (parent[v] >= 0) u[parent[v]] -= f[v];
         }
         return u;
     };
@@ -419,7 +466,7 @@ Result solve(const Instance& in, const Options& opt) {
     auto loss = [&](const std::vector<double>& f) {
         E.multiply(f, Ef_buf);
         double L = 0.0;
-        for (int i = 0; i < n; ++i) L += binomial_loss(Ef_buf[i] / chat[i], in.variant[i], in.total[i]);
+        for (int i = 0; i < n; ++i) L += binomial_loss(Ef_buf[i] / chat[i], variant[i], total[i]);
         for (int r = n; r < rows; ++r) L += wrow[r - n] * (Ef_buf[r] - mu[r - n]) * (Ef_buf[r] - mu[r - n]);
         return L;
     };
@@ -428,7 +475,7 @@ Result solve(const Instance& in, const Options& opt) {
     std::vector<double> psi(k), path(k), gs;
     auto dual_value = [&](const std::vector<double>& beta) {
         double d = 0.0;
-        for (int i = 0; i < n; ++i) d += h_snv(beta[i], chat[i], in.variant[i], in.total[i]);
+        for (int i = 0; i < n; ++i) d += h_snv(beta[i], chat[i], variant[i], total[i]);
         for (int s = 0; s < ell; ++s) {
             gs.assign(seg_start[s + 1] - seg_start[s], 0.0);
             for (int r = seg_start[s]; r < seg_start[s + 1]; ++r) gs[r - seg_start[s]] = mu[r - n] + beta[r] / (2.0 * wrow[r - n]);
@@ -443,7 +490,7 @@ Result solve(const Instance& in, const Options& opt) {
         ET.multiply(beta, psi);
         double best = INF;
         for (int v : preorder) {
-            path[v] = psi[v] + (in.parent[v] < 0 ? 0.0 : path[in.parent[v]]);
+            path[v] = psi[v] + (parent[v] < 0 ? 0.0 : path[parent[v]]);
             best = std::min(best, path[v]);
         }
         return d + best;
@@ -474,8 +521,8 @@ Result solve(const Instance& in, const Options& opt) {
         for (int i = 0; i < n; ++i) {
             double y = Ef_buf[i];
             // a term without reads contributes nothing (avoids 0/0 when y_i = 0 or y_i = hat c_i)
-            grow[i] = (in.variant[i] > 0 ? -in.variant[i] / y : 0.0) +
-                      (in.total[i] > in.variant[i] ? (in.total[i] - in.variant[i]) / (chat[i] - y) : 0.0);
+            grow[i] = (variant[i] > 0 ? -variant[i] / y : 0.0) +
+                      (total[i] > variant[i] ? (total[i] - variant[i]) / (chat[i] - y) : 0.0);
         }
         for (int r = n; r < rows; ++r) grow[r] = 2.0 * wrow[r - n] * (Ef_buf[r] - mu[r - n]);
     };
@@ -493,7 +540,7 @@ Result solve(const Instance& in, const Options& opt) {
             ET.multiply(grow, gf);
             for (int j = 0; j < k; ++j) {  // dL/du_v: sum of dL/df_w over w on the path from the root to v
                 int v = preorder[j];
-                gu[v] = gf[v] + (in.parent[v] < 0 ? 0.0 : gu[in.parent[v]]);
+                gu[v] = gf[v] + (parent[v] < 0 ? 0.0 : gu[parent[v]]);
             }
             double mean = 0.0, spread = 0.0;
             for (int v = 0; v < k; ++v) mean += u[v] * gu[v];
@@ -532,9 +579,9 @@ Result solve(const Instance& in, const Options& opt) {
         for (int i = 0; i < n; ++i) {
             // the VAF clipped to [1 / (2 (d + 1)), 1 - 1 / (2 (d + 1))], the resolution of the reads: a
             // clone whose starting usage is 0 would otherwise give a huge multiplier that ADMM cannot undo
-            const double lo = 0.5 / (in.total[i] + 1.0);
+            const double lo = 0.5 / (total[i] + 1.0);
             const double pi = std::min(std::max(Ef[i] / chat[i], lo), 1.0 - lo);
-            const double g = (-in.variant[i] / pi + (in.total[i] - in.variant[i]) / (1.0 - pi)) / chat[i];
+            const double g = (-variant[i] / pi + (total[i] - variant[i]) / (1.0 - pi)) / chat[i];
             lam[i] = g / rho[i];
         }
         for (int r = n; r < rows; ++r) lam[r] = 2.0 * wrow[r - n] * (Ef[r] - mu[r - n]) / rho[r];
@@ -549,22 +596,14 @@ Result solve(const Instance& in, const Options& opt) {
     std::vector<double> pprev(n, -1.0);  // previous y_i / hat c_i, the start of the next y-update
     // the y-update in the variable p = y / hat c: argmin binomial_loss(p) + r/2 (p - w)^2 with
     // r = rho hat c^2 and w = z / hat c; r, v and d - v are fixed, w changes every iteration
-    std::vector<double> prox_r(n), prox_v(n), prox_dv(n), prox_w(n), prox_p(n);
+    std::vector<double> prox_w(n), prox_p(n);
     std::vector<unsigned char> prox_done(n);
-    for (int i = 0; i < n; ++i) {
-        prox_r[i] = rho[i] * chat[i] * chat[i];
-        prox_v[i] = in.variant[i];
-        prox_dv[i] = in.total[i] - in.variant[i];
-    }
     // Anderson acceleration (type II, Walker and Ni 2011) with a safeguard: an extrapolated state
     // is kept only if its residual is no larger than that of the last accepted state.
     std::vector<double> aa_xf(f), aa_xlam(lam), aa_gf, aa_glam, aa_pgf, aa_pglam, aa_r(k + rows);
     if (opt.anderson_memory > kMaxAnderson) throw std::invalid_argument("anderson_memory must be at most " + std::to_string(kMaxAnderson));
     const int aa_M = std::max(opt.anderson_memory, 0);
     std::vector<double> aa_dg(static_cast<size_t>(aa_M) * (k + rows)), aa_dr(static_cast<size_t>(aa_M) * (k + rows)), aa_gram(aa_M * aa_M), aa_b(aa_M), aa_pr(k + rows);
-    std::vector<double> sqrt_sigma(k), sqrt_rho(rows);
-    for (int v = 0; v < k; ++v) sqrt_sigma[v] = std::sqrt(sigma[v]);
-    for (int r = 0; r < rows; ++r) sqrt_rho[r] = std::sqrt(rho[r]);
     int aa_head = 0, aa_count = 0;
     bool aa_has_prev = false, aa_trial = false;
     double aa_ref_norm = INF;
@@ -575,10 +614,10 @@ Result solve(const Instance& in, const Options& opt) {
         if (opt.warm_prox) {
             binomial_prox_fast(n, prox_r.data(), prox_w.data(), prox_v.data(), prox_dv.data(), pprev.data(), prox_p.data(), prox_done.data());
             for (int i = 0; i < n; ++i) {
-                pprev[i] = prox_done[i] ? prox_p[i] : binomial_prox(prox_r[i], prox_w[i], in.variant[i], in.total[i], pprev[i]);
+                pprev[i] = prox_done[i] ? prox_p[i] : binomial_prox(prox_r[i], prox_w[i], variant[i], total[i], pprev[i]);
             }
         } else {
-            for (int i = 0; i < n; ++i) pprev[i] = binomial_prox(prox_r[i], prox_w[i], in.variant[i], in.total[i], -1.0);
+            for (int i = 0; i < n; ++i) pprev[i] = binomial_prox(prox_r[i], prox_w[i], variant[i], total[i], -1.0);
         }
         for (int i = 0; i < n; ++i) yg[i] = chat[i] * pprev[i];
         for (int s = 0; s < ell; ++s) {
@@ -597,9 +636,9 @@ Result solve(const Instance& in, const Options& opt) {
         for (int r = 0; r < rows; ++r) q[r] = rho[r] * (Ef[r] - yg[r] + lam[r]);
         ET.multiply(q, ETq);
         for (int v = 0; v < k; ++v) target[0][v] = f[v] - ETq[v] / sigma[v];
-        tsddp.update_frequency_matrix(target);
-        tsddp.solve();
-        f = tsddp.frequencies[0];
+        tsddp->update_frequency_matrix(target);
+        tsddp->solve();
+        f = tsddp->frequencies[0];
         E.multiply(f, Ef);
         for (int r = 0; r < rows; ++r) lam[r] += Ef[r] - yg[r];
         ++t;
@@ -740,6 +779,25 @@ Result solve(const Instance& in, const Options& opt) {
     res.lower_bound = d;
     res.iterations = t;
     res.kappa = kappa;
+    res.setup_ms = 0.0;
+    res.runtime_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
+    return res;
+}
+
+PreparedSolver::PreparedSolver(const Instance& instance, const Options& options) : impl(std::make_unique<Impl>(instance, options)) {}
+PreparedSolver::~PreparedSolver() = default;
+PreparedSolver::PreparedSolver(PreparedSolver&&) noexcept = default;
+PreparedSolver& PreparedSolver::operator=(PreparedSolver&&) noexcept = default;
+double PreparedSolver::setup_ms() const { return impl->setup_ms; }
+int PreparedSolver::num_penalty_targets() const { return static_cast<int>(impl->pen_row.size()); }
+Result PreparedSolver::run(const Options& options) { return impl->run(impl->init_targets, options); }
+Result PreparedSolver::run(const std::vector<double>& penalty_targets, const Options& options) { return impl->run(penalty_targets, options); }
+
+Result solve(const Instance& instance, const Options& options) {
+    auto start = std::chrono::high_resolution_clock::now();
+    PreparedSolver prepared(instance, options);
+    Result res = prepared.run(options);
+    res.setup_ms = prepared.setup_ms();
     res.runtime_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
     return res;
 }

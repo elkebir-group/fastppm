@@ -1,6 +1,7 @@
 #ifndef COPY_NUMBER_ADMM_SOLVER_H
 #define COPY_NUMBER_ADMM_SOLVER_H
 
+#include <memory>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -61,9 +62,37 @@ namespace CopyNumberADMM {
         int anderson_accepted, anderson_rejected;
         double kappa;                     // kappa used (0 in scalar mode)
         bool converged;
-        double runtime_ms;
+        double runtime_ms;                // of the run (solve: setup included)
+        double setup_ms = 0.0;            // of the preparation (solve only)
     };
 
+    /*
+     * The part of solve that does not depend on the penalty targets: the event matrix, kappa, rho, the
+     * damping sigma and the tree solver of the f-update. Built once from an Instance and the options
+     * rho and kappa (which fix the penalties); `run` then performs the iterations. The structure of
+     * instance.node_penalty (nodes and weights) is fixed here; its targets are the default targets
+     * of run and may be replaced at every run. A run uses every other field of its Options (eps,
+     * initial_usages, ...); rho and kappa of the Options passed to run are ignored.
+     * A PreparedSolver is not thread-safe (run changes its scratch state); use one per thread.
+     */
+    class PreparedSolver {
+    public:
+        PreparedSolver(const Instance& instance, const Options& options);
+        ~PreparedSolver();
+        PreparedSolver(PreparedSolver&&) noexcept;
+        PreparedSolver& operator=(PreparedSolver&&) noexcept;
+
+        // one target per entry of instance.node_penalty (also those of weight 0), in that order
+        Result run(const std::vector<double>& penalty_targets, const Options& options);
+        Result run(const Options& options);  // with the targets of the instance
+        double setup_ms() const;
+        int num_penalty_targets() const;
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl;
+    };
+
+    // prepare + run
     Result solve(const Instance& instance, const Options& options);
 };
 

@@ -60,6 +60,8 @@ namespace CopyNumberADMM {
         long long inner_iterations = 0;
         bool converged = false;
         double runtime_ms = 0.0;
+        double setup_ms = 0.0;                        // wall time of preparing the segment solvers of the penalized loop
+        double run_ms = 0.0;                          // summed run time of the penalized segment solves (over threads)
     };
 
     ConsensusResult solve_consensus(const ConsensusProblem& problem, const ConsensusOptions& options);

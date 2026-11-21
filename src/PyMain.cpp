@@ -321,6 +321,7 @@ py::dict regress_copy_number(
     result["anderson_rejected"] = r.anderson_rejected;
     result["converged"] = r.converged;
     result["runtime"] = r.runtime_ms;
+    result["setup_ms"] = r.setup_ms;
     return result;
 }
 
@@ -433,6 +434,8 @@ py::dict regress_copy_number_consensus(
     result["inner_iterations"] = r.inner_iterations;
     result["converged"] = r.converged;
     result["runtime"] = r.runtime_ms;
+    result["setup_ms"] = r.setup_ms;
+    result["run_ms"] = r.run_ms;
     return result;
 }
 
