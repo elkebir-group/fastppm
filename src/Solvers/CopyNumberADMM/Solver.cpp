@@ -357,7 +357,11 @@ Result solve(const Instance& in, const Options& opt) {
     for (size_t j = 0; j < pen_w.size(); ++j) wrow[pen_start - n + j] = pen_w[j];
 
     // Penalty per row of E: rho, or kappa times the curvature of the row's loss
-    // (SNV i: d / (hat c^2 p (1 - p)) at p = (v + 1/2) / (d + 1); segment rows: 2).
+    // (SNV i: d / (hat c^2 p (1 - p)) at p = v / d clamped to [0.05, 0.95]; segment rows: 2).
+    // The clamp keeps the curvature of a row with (almost) no variant or no reference reads at
+    // most 20 d / hat c^2 (about 1 / delta, not d / (v + 1/2), times the curvature of a typical
+    // row): unclamped, such a row has curvature of order d^2, the largest rho and the damping
+    // sigma of its clones follow it, and the penalty is not invariant to the scale of the reads.
     // A diagonal penalty R is ADMM on the rescaled constraint R^(1/2)(y, g) = R^(1/2) E f.
     std::vector<double> row_abs(rows, 0.0), sigma(k, 0.0);
     for (int r = 0; r < rows; ++r) {
@@ -365,7 +369,9 @@ Result solve(const Instance& in, const Options& opt) {
     }
     std::vector<double> curv(rows);
     for (int i = 0; i < n; ++i) {
-        double p = (in.variant[i] + 0.5) / (in.total[i] + 1.0);
+        constexpr double kPMin = 0.05;
+        double p = in.total[i] > 0.0 ? in.variant[i] / in.total[i] : 0.5;
+        p = std::min(std::max(p, kPMin), 1.0 - kPMin);
         curv[i] = (in.total[i] > 0.0 ? in.total[i] : 1.0) / (chat[i] * chat[i] * p * (1.0 - p));
     }
     for (int r = n; r < rows; ++r) curv[r] = 2.0 * wrow[r - n];
