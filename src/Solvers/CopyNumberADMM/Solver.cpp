@@ -318,10 +318,17 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     };
     std::vector<double> row(k);
     for (int i = 0; i < n; ++i) {
+        bool present = false;
         for (int v = 0; v < k; ++v) {
             int par = in.parent[v] < 0 ? 0 : in.multiplicity[i][in.parent[v]];
             row[v] = in.multiplicity[i][v] - par;
+            present = present || in.multiplicity[i][v] != 0;
         }
+        // An SNV with multiplicity 0 in every clone has VAF 0, so variant reads make the loss infinite
+        // (Definition 1(ii) excludes it); fail instead of iterating on an infeasible instance.
+        if (!present && in.variant[i] > 0.0)
+            throw std::invalid_argument("SNV row " + std::to_string(i) + " has multiplicity 0 in every clone but " +
+                                        std::to_string(in.variant[i]) + " variant reads");
         push_row(row);
     }
     seg_start.assign(ell + 1, n);
