@@ -307,7 +307,11 @@ py::dict regress_copy_number(
                                       segment_weight.value_or(std::vector<double>()), node_penalty};
     CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, verbose, anderson_memory, anderson_reg, warm_prox, {}};
     if (initial_usages) options.initial_usages = *initial_usages;
-    CopyNumberADMM::Result r = CopyNumberADMM::solve(instance, options);
+    CopyNumberADMM::Result r;
+    {
+        py::gil_scoped_release release;  // independent solves can run on Python threads
+        r = CopyNumberADMM::solve(instance, options);
+    }
 
     py::dict result;
     result["usages"] = r.usages;
