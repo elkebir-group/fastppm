@@ -19,6 +19,9 @@
 namespace CopyNumberADMM {
 namespace {
     const double INF = std::numeric_limits<double>::infinity();
+    // exact pins: a component whose mass is below this is fixed (mass 0): a tiny positive mass only makes ADMM
+    // chase frequencies of order 1e-11 that change the loss by less than the tolerance
+    const double kMassFloor = 1e-9;
 
     // Compressed sparse rows.
     struct Sparse {
@@ -281,6 +284,19 @@ struct PreparedSolver::Impl {
     std::vector<std::vector<double>> target, weight;
     std::unique_ptr<L2Solver::BasicSolver<double>> tsddp;
     double setup_ms = 0.0;
+    // exact pins (Options::exact_pins)
+    bool exact = false;
+    std::vector<int> pin_entry;    // per entry of node_penalty: its node if it pins one, else -1
+    std::vector<int> head;         // per node: nearest ancestor-or-self that is pinned or the root
+    struct Comp {
+        int h = -1;
+        std::vector<int> nodes;    // head first, then the free nodes, in preorder
+        digraph<int> g;
+        std::vector<int> vmap;
+        std::vector<std::vector<double>> tgt, wt;
+        std::unique_ptr<L2Solver::BasicSolver<double>> solver;
+    };
+    std::vector<Comp> comps;
 
     Impl(const Instance& in, const Options& opt);
     Result run(const std::vector<double>& pen_targets, const Options& opt);
@@ -357,11 +373,14 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     // Node-frequency penalty rows: the row e_v of E (f_v), loss w (f_v - t)^2, no constraint set
     // (an unconstrained g in the y-update). Rows with w = 0 carry no loss and are dropped.
     pen_start = E.rows;
+    exact = opt.exact_pins;
     for (auto& [v, t, w] : in.node_penalty) {
         pen_row.push_back(-1);
         if (v < 0 || v >= k) throw std::invalid_argument("node_penalty: node out of range");
         if (!(w >= 0.0) || !std::isfinite(w) || !std::isfinite(t)) throw std::invalid_argument("node_penalty: weight must be finite and nonnegative, target finite");
         init_targets.push_back(t);
+        pin_entry.push_back(exact && w > 0.0 && v != root ? v : -1);
+        if (exact) continue;
         if (w == 0.0) continue;
         pen_row.back() = static_cast<int>(mu.size());
         std::fill(row.begin(), row.end(), 0.0);
@@ -418,6 +437,7 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     // Damping (19), sigma_v = sum_j rho_j |e_jv| sum_w |e_jw|.
     for (int v = 0; v < k; ++v) {
         for (int p = ET.ptr[v]; p < ET.ptr[v + 1]; ++p) sigma[v] += rho[ET.idx[p]] * std::abs(ET.val[p]) * row_abs[ET.idx[p]];
+        if (exact && !(sigma[v] > 0.0) && std::find(pin_entry.begin(), pin_entry.end(), v) != pin_entry.end()) { sigma[v] = 1.0; continue; }  // fixed
         if (!(sigma[v] > 0.0)) throw std::invalid_argument("clone " + std::to_string(v) + " does not differ from its parent");
     }
 
@@ -433,6 +453,33 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     tsddp = std::make_unique<L2Solver::BasicSolver<double>>(tree, vertex_map, target, weight, root);
     tsddp->set_fix_root_frequency(true);
     tsddp->initialize();
+
+    if (exact) {  // components of the tree cut above the pinned nodes, one projection solver per component
+        std::vector<char> pinned(k, 0);
+        for (int v : pin_entry) if (v >= 0) pinned[v] = 1;
+        head.assign(k, root);
+        for (int v : preorder) head[v] = (v == root || pinned[v]) ? v : head[parent[v]];
+        std::vector<int> comp_of(k, -1);
+        for (int v : preorder) {
+            if (head[v] == v) { comp_of[v] = static_cast<int>(comps.size()); comps.emplace_back(); comps.back().h = v; }
+            comps[comp_of[head[v]]].nodes.push_back(v);
+        }
+        for (auto& c : comps) {
+            if (c.nodes.size() < 2) continue;
+            const int kc = static_cast<int>(c.nodes.size());
+            std::vector<int> loc(k, -1);
+            for (int j = 0; j < kc; ++j) loc[c.nodes[j]] = j;
+            c.vmap.assign(kc, 0);
+            for (int j = 0; j < kc; ++j) c.vmap[j] = c.g.add_vertex(j);
+            for (int j = 1; j < kc; ++j) c.g.add_edge(c.vmap[loc[parent[c.nodes[j]]]], c.vmap[j]);
+            c.tgt.assign(1, std::vector<double>(kc, 0.0));
+            c.wt.assign(1, std::vector<double>(kc, 0.0));
+            for (int j = 0; j < kc; ++j) c.wt[0][j] = sigma[c.nodes[j]] / 2.0;
+            c.solver = std::make_unique<L2Solver::BasicSolver<double>>(c.g, c.vmap, c.tgt, c.wt, 0);
+            c.solver->set_fix_root_frequency(true);
+            c.solver->initialize();
+        }
+    }
 
     sqrt_sigma.resize(k);
     sqrt_rho.resize(rows);
@@ -454,6 +501,73 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         if (!std::isfinite(pen_targets[j])) throw std::invalid_argument("node_penalty: weight must be finite and nonnegative, target finite");
         if (pen_row[j] >= 0) mu[pen_row[j]] = pen_targets[j];
     }
+    // exact pins: the pinned values, P_x (the pinned frequency hanging below x inside its component) and the
+    // mass m_h of each component (the sum of the usages of its nodes)
+    std::vector<double> tpin(k, 0.0), Pfix(k, 0.0), mass(comps.size(), 0.0), f0, Ef0;
+    std::vector<int> comp_idx(k, -1);
+    if (exact) {
+        std::vector<char> pinned(k, 0);
+        for (size_t j = 0; j < pin_entry.size(); ++j)
+            if (pin_entry[j] >= 0) { tpin[pin_entry[j]] = pen_targets[j]; pinned[pin_entry[j]] = 1; }
+        for (int v = 0; v < k; ++v) {
+            if (!pinned[v]) continue;
+            for (int y = parent[v];; y = parent[y]) { Pfix[y] += tpin[v]; if (head[y] == y) break; }
+        }
+        std::vector<double> u0(k, 0.0);
+        for (size_t c = 0; c < comps.size(); ++c) {
+            const int h = comps[c].h;
+            for (int x : comps[c].nodes) comp_idx[x] = static_cast<int>(c);
+            mass[c] = (h == root ? 1.0 : tpin[h]) - Pfix[h];
+            if (mass[c] < -1e-9) {
+                Result bad;
+                bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
+                bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;
+                return bad;
+            }
+            if (mass[c] < kMassFloor) mass[c] = 0.0;  // below the floor: fixed (its nodes at P_x)
+            u0[h] = mass[c];
+        }
+        f0 = u0;
+        for (int j = k - 1; j > 0; --j) f0[parent[preorder[j]]] += f0[preorder[j]];
+        Ef0.resize(rows);
+        E.multiply(f0, Ef0);
+    }
+    // f-update with exact pins: projection (weights sigma/2) onto the pinned polytope, component by component;
+    // in a component with head h the free frequencies are f_x = P_x + m_h g_x with g a frequency vector of the
+    // component tree with root frequency 1 (a uniform factor m_h^2 on the weights does not move the argmin)
+    auto project_pinned = [&](const std::vector<double>& tg, std::vector<double>& out) {
+        out.assign(k, 0.0);
+        for (size_t c = 0; c < comps.size(); ++c) {
+            auto& C = comps[c];
+            out[C.h] = C.h == root ? 1.0 : tpin[C.h];
+            const int kc = static_cast<int>(C.nodes.size());
+            if (kc < 2) continue;
+            if (!(mass[c] > 0.0)) {
+                for (int j = 1; j < kc; ++j) out[C.nodes[j]] = Pfix[C.nodes[j]];
+                continue;
+            }
+            C.tgt[0][0] = 1.0;
+            for (int j = 1; j < kc; ++j) C.tgt[0][j] = (tg[C.nodes[j]] - Pfix[C.nodes[j]]) / mass[c];
+            C.solver->update_frequency_matrix(C.tgt);
+            C.solver->solve();
+            for (int j = 1; j < kc; ++j) out[C.nodes[j]] = Pfix[C.nodes[j]] + mass[c] * C.solver->frequencies[0][j];
+        }
+    };
+    // usages rescaled to the simplex (or, with exact pins, each component to its mass)
+    auto normalize_u = [&](std::vector<double>& u) {
+        if (!exact) {
+            double total = 0.0;
+            for (double x : u) total += x;
+            for (double& x : u) x /= total;
+            return;
+        }
+        std::vector<double> cs(comps.size(), 0.0);
+        for (int v = 0; v < k; ++v) cs[comp_idx[v]] += u[v];
+        for (int v = 0; v < k; ++v) {
+            const int c = comp_idx[v];
+            u[v] = cs[c] > 0.0 ? u[v] * (mass[c] / cs[c]) : (v == comps[c].h ? mass[c] : 0.0);
+        }
+    };
 
     auto f_from_u = [&](const std::vector<double>& u) {
         std::vector<double> f(u);
@@ -500,13 +614,26 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             path[v] = psi[v] + (parent[v] < 0 ? 0.0 : path[parent[v]]);
             best = std::min(best, path[v]);
         }
-        return d + best;
+        if (!exact) return d + best;
+        // min of psi . f over the pinned polytope: sum over components of m_h times the smallest path sum in it
+        std::vector<double> mn(comps.size(), INF);
+        for (int v = 0; v < k; ++v) mn[comp_idx[v]] = std::min(mn[comp_idx[v]], path[v]);
+        for (size_t c = 0; c < comps.size(); ++c) if (mass[c] > 0.0) d += mass[c] * mn[c];
+        return d;
     };
 
     // Dilution (25).
     auto dilute = [&](const std::vector<double>& f) {
         E.multiply(f, Ef_buf);
         double theta = 1.0;
+        if (exact) {  // toward f0 (every component's mass on its head), which keeps the pins
+            for (int i = 0; i < n; ++i) {
+                if (Ef_buf[i] > chat[i]) theta = Ef0[i] >= chat[i] ? 0.0 : std::min(theta, (chat[i] - Ef0[i]) / (Ef_buf[i] - Ef0[i]));
+            }
+            std::vector<double> fd(f);
+            for (int v = 0; v < k; ++v) fd[v] = theta * f[v] + (1.0 - theta) * f0[v];
+            return fd;
+        }
         for (int i = 0; i < n; ++i) {
             if (Ef_buf[i] > 0.0) theta = std::min(theta, chat[i] / Ef_buf[i]);
         }
@@ -538,6 +665,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         for (double& x : u) x = std::max(x, 0.0);
         if (!std::isfinite(Lf)) {  // an SNV with reads has frequency 0: give every clone a tiny usage
             for (double& x : u) x = (1.0 - 1e-9) * x + 1e-9 / k;
+            if (exact) normalize_u(u);
             f = f_from_u(u);
             Lf = loss(f);
             if (!std::isfinite(Lf)) return;
@@ -556,9 +684,8 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             bool accepted = false;
             for (double c = 5.0; c > 1e-6; c /= 2.0) {  // the largest change of log u_v is c
                 std::vector<double> u2(k);
-                double total = 0.0;
-                for (int v = 0; v < k; ++v) { u2[v] = u[v] * std::exp(-c / spread * (gu[v] - mean)); total += u2[v]; }
-                for (double& x : u2) x /= total;
+                for (int v = 0; v < k; ++v) u2[v] = u[v] * std::exp(-c / spread * (gu[v] - mean));
+                normalize_u(u2);
                 std::vector<double> f2 = f_from_u(u2);
                 double L2 = loss(f2);
                 if (L2 < Lf) { u = u2; f = f2; Lf = L2; accepted = true; break; }
@@ -580,6 +707,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         for (double& x : u0) x /= sum;
         f = f_from_u(u0);
     }
+    if (exact) { std::vector<double> fp; project_pinned(f, fp); f = fp; }
     E.multiply(f, Ef);
     if (!opt.initial_usages.empty()) {
         // lambda = grad L(E f) / rho: the y-update is then at its fixed point y = E f
@@ -592,6 +720,30 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             lam[i] = g / rho[i];
         }
         for (int r = n; r < rows; ++r) lam[r] = 2.0 * wrow[r - n] * (Ef[r] - mu[r - n]) / rho[r];
+    }
+    // exact pins: an SNV row whose nodes all have fixed frequencies (pinned, the root, or in a component of mass
+    // 0) has a constant E f. Its y stays at E f and its multiplier at the gradient there (the optimal ones), so
+    // that ADMM does not spend iterations converging a multiplier the solution cannot move. A constant row with
+    // an infinite loss (variant reads at frequency 0, or reference reads at VAF 1) makes the pins infeasible.
+    std::vector<int> const_rows;
+    if (exact) {
+        std::vector<char> fixed(k, 0);
+        for (int v = 0; v < k; ++v) fixed[v] = head[v] == v || !(mass[comp_idx[v]] > 0.0);
+        for (int i = 0; i < n; ++i) {
+            bool c = true;
+            for (int p = E.ptr[i]; p < E.ptr[i + 1] && c; ++p) c = E.val[p] == 0.0 || fixed[E.idx[p]];
+            if (!c) continue;
+            const double pi = Ef[i] / chat[i];
+            if ((variant[i] > 0 && !(pi > 0.0)) || (total[i] > variant[i] && !(pi < 1.0))) {
+                Result bad;
+                bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
+                bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;
+                return bad;
+            }
+            const double g = ((variant[i] > 0 ? -variant[i] / pi : 0.0) + (total[i] > variant[i] ? (total[i] - variant[i]) / (1.0 - pi) : 0.0)) / chat[i];
+            lam[i] = g / rho[i];
+            const_rows.push_back(i);
+        }
     }
 
     Result res;
@@ -640,12 +792,17 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         if (opt.alpha != 1.0) {
             for (int r = 0; r < rows; ++r) yg[r] = opt.alpha * yg[r] + (1.0 - opt.alpha) * Ef[r];
         }
+        for (int r : const_rows) yg[r] = Ef[r];
         for (int r = 0; r < rows; ++r) q[r] = rho[r] * (Ef[r] - yg[r] + lam[r]);
         ET.multiply(q, ETq);
         for (int v = 0; v < k; ++v) target[0][v] = f[v] - ETq[v] / sigma[v];
-        tsddp->update_frequency_matrix(target);
-        tsddp->solve();
-        f = tsddp->frequencies[0];
+        if (exact) {
+            project_pinned(target[0], f);
+        } else {
+            tsddp->update_frequency_matrix(target);
+            tsddp->solve();
+            f = tsddp->frequencies[0];
+        }
         E.multiply(f, Ef);
         for (int r = 0; r < rows; ++r) lam[r] += Ef[r] - yg[r];
         ++t;

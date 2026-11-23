@@ -51,6 +51,13 @@ namespace CopyNumberADMM {
         // warm start: usages to start from (one per clone; empty: uniform). The multipliers start at
         // lambda = grad L(E f) / rho, the value they take at a fixed point with these usages.
         std::vector<double> initial_usages;
+        // exact pins: every node_penalty entry with w > 0 fixes f_v = t exactly (a hard constraint; its weight
+        // is ignored) instead of adding a squared-loss row. The feasible set is then a product of scaled
+        // simplices, one per component of the tree cut above the pinned nodes; the f-update projects onto it
+        // component by component and the lower bound minimizes over it. If the pins are infeasible (a pinned
+        // node's target below the sum of its pinned descendants' next to it), run returns at once with
+        // pins_infeasible set. Fixed when the solver is prepared.
+        bool exact_pins = false;
     };
 
     struct Result {
@@ -64,6 +71,7 @@ namespace CopyNumberADMM {
         bool converged;
         double runtime_ms;                // of the run (solve: setup included)
         double setup_ms = 0.0;            // of the preparation (solve only)
+        bool pins_infeasible = false;     // exact_pins only: the pins admit no feasible frequencies
     };
 
     /*

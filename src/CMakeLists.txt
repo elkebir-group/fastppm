@@ -12,6 +12,7 @@ add_library(fastppm-lib STATIC
     Solvers/SeparableADMM/Solver.cpp
     Solvers/CopyNumberADMM/Solver.cpp
     Solvers/CopyNumberADMM/Consensus.cpp
+    Solvers/CopyNumberADMM/Pinned.cpp
     Solvers/L2/Solver.cpp
 )
 

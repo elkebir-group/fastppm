@@ -4,6 +4,7 @@
 #include "Solvers/L2/Solver.h"
 #include "Solvers/CopyNumberADMM/Solver.h"
 #include "Solvers/CopyNumberADMM/Consensus.h"
+#include "Solvers/CopyNumberADMM/Pinned.h"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -280,7 +281,8 @@ py::dict regress_copy_number(
     int anderson_memory,
     double anderson_reg,
     const std::optional<std::vector<double>>& initial_usages,
-    const std::vector<std::tuple<int, double, double>>& node_penalty
+    const std::vector<std::tuple<int, double, double>>& node_penalty,
+    bool exact_pins
 ) {
     // SNV inputs are NumPy arrays (lists are converted): one copy instead of a conversion per element
     if (multiplicity.ndim() != 2 || multiplicity.shape(1) != static_cast<py::ssize_t>(parent.size()))
@@ -307,6 +309,7 @@ py::dict regress_copy_number(
                                       segment_weight.value_or(std::vector<double>()), node_penalty};
     CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, verbose, anderson_memory, anderson_reg, warm_prox, {}};
     if (initial_usages) options.initial_usages = *initial_usages;
+    options.exact_pins = exact_pins;
     CopyNumberADMM::Result r;
     {
         py::gil_scoped_release release;  // independent solves can run on Python threads
@@ -326,6 +329,7 @@ py::dict regress_copy_number(
     result["converged"] = r.converged;
     result["runtime"] = r.runtime_ms;
     result["setup_ms"] = r.setup_ms;
+    result["pins_infeasible"] = r.pins_infeasible;
     return result;
 }
 
@@ -443,6 +447,115 @@ py::dict regress_copy_number_consensus(
     return result;
 }
 
+namespace {
+// (n, m) C-contiguous array of the given type to a row-major vector, checking the shape
+template <class T>
+std::vector<T> rows_of(const py::handle& h, py::ssize_t& n, py::ssize_t m, const char* what) {
+    auto a = py::array_t<T, py::array::c_style | py::array::forcecast>::ensure(h);
+    if (!a) throw std::invalid_argument(std::string("pinned tree: cannot convert ") + what + " to an array");
+    if (m < 0) {  // 1-d
+        if (a.ndim() != 1) throw std::invalid_argument(std::string("pinned tree: ") + what + " must be 1-d");
+        n = a.shape(0);
+    } else {
+        if (a.ndim() != 2 || a.shape(1) != m) throw std::invalid_argument(std::string("pinned tree: ") + what + " has the wrong shape");
+        if (n >= 0 && a.shape(0) != n) throw std::invalid_argument(std::string("pinned tree: ") + what + " has the wrong number of rows");
+        n = a.shape(0);
+    }
+    return std::vector<T>(a.data(), a.data() + a.size());
+}
+}
+
+py::dict regress_copy_number_pinned(
+    const std::vector<py::dict>& trees,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& targets,
+    double pin_weight,
+    const std::optional<std::vector<py::object>>& initial_usages,
+    int threads,
+    double rho,
+    double kappa,
+    double eps,
+    int max_iterations,
+    int check_every,
+    int polish_steps,
+    double alpha,
+    bool warm_prox,
+    int anderson_memory,
+    double anderson_reg,
+    bool exact_pins,
+    int exact_max_iterations
+) {
+    if (targets.ndim() != 2) throw std::invalid_argument("targets must be an array of shape (K, P)");
+    const py::ssize_t K = targets.shape(0), P = targets.shape(1);
+    std::vector<double> tg(targets.data(), targets.data() + targets.size());
+    std::vector<CopyNumberADMM::PinnedTree> pts(trees.size());
+    for (size_t i = 0; i < trees.size(); ++i) {
+        const py::dict& d = trees[i];
+        auto& t = pts[i];
+        py::ssize_t k = -1, n = -1, ns = -1, one = -1;
+        t.parent = rows_of<int>(d["parent"], k, -1, "parent");
+        t.k = static_cast<int>(k);
+        t.states = d["states"].cast<std::vector<CopyNumberADMM::State>>();
+        t.multiplicity = rows_of<int>(d["multiplicity"], n, k, "multiplicity");
+        t.n = static_cast<int>(n);
+        t.variant = rows_of<double>(d["variant"], n, P, "variant");
+        t.total = rows_of<double>(d["total"], n, P, "total");
+        t.mu_states = d["mu_states"].cast<std::vector<CopyNumberADMM::State>>();
+        ns = static_cast<py::ssize_t>(t.mu_states.size());
+        t.mu = rows_of<double>(d["mu"], ns, P, "mu");
+        t.mean_copy_number = rows_of<double>(d["mean_copy_number"], one, -1, "mean_copy_number");
+        t.weight = d["weight"].cast<double>();
+        one = -1;
+        t.pin_nodes = rows_of<int>(d["pin_nodes"], one, -1, "pin_nodes");
+        (void)K;
+    }
+    std::vector<std::vector<double>> u0;
+    if (initial_usages) {
+        if (initial_usages->size() != trees.size()) throw std::invalid_argument("initial_usages must have one entry per tree");
+        u0.resize(trees.size());
+        for (size_t i = 0; i < trees.size(); ++i) {
+            if ((*initial_usages)[i].is_none()) continue;
+            py::ssize_t k = pts[i].k;
+            u0[i] = rows_of<double>((*initial_usages)[i], k, P, "initial_usages");
+        }
+    }
+    CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, false, anderson_memory, anderson_reg, warm_prox, {}};
+    CopyNumberADMM::PinnedResult r;
+    {
+        py::gil_scoped_release release;
+        r = CopyNumberADMM::solve_pinned(pts, static_cast<int>(P), tg, pin_weight, options, threads, u0, exact_pins, exact_max_iterations);
+    }
+    auto mat = [&](const std::vector<double>& x, py::ssize_t rows) {
+        py::array_t<double> a({rows, P});
+        std::copy(x.begin(), x.end(), a.mutable_data());
+        return a;
+    };
+    auto imat = [&](const std::vector<int>& x, py::ssize_t rows) {
+        py::array_t<int> a({rows, P});
+        std::copy(x.begin(), x.end(), a.mutable_data());
+        return a;
+    };
+    py::list F, U;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        F.append(mat(r.frequencies[i], pts[i].k));
+        U.append(mat(r.usages[i], pts[i].k));
+    }
+    const py::ssize_t T = static_cast<py::ssize_t>(pts.size());
+    py::dict result;
+    result["frequencies"] = F;
+    result["usages"] = U;
+    result["loss"] = mat(r.loss, T);
+    result["iterations"] = imat(r.iterations, T);
+    result["converged"] = imat(r.converged, T);
+    result["kept"] = imat(r.kept, T);
+    result["fallback"] = imat(r.fallback, T);
+    result["exact_loss"] = mat(r.exact_loss, T);
+    result["exact_lower_bound"] = mat(r.exact_lower_bound, T);
+    result["exact_iterations"] = imat(r.exact_iterations, T);
+    result["run_ms"] = r.run_ms;
+    result["solve_ms"] = r.solve_ms;
+    return result;
+}
+
 PYBIND11_MODULE(fastppm, m) {
     m.doc() = "fastppm: fast perfect phylogeny mixture";
 
@@ -488,7 +601,8 @@ PYBIND11_MODULE(fastppm, m) {
         "variant and total are real-valued reads (0 <= variant <= total). node_penalty is an optional list of\n"
         "(node, target, weight) with weight >= 0 adding sum_j weight_j (f_{node_j} - target_j)^2 to the loss, where\n"
         "f_v is the frequency of node v; like the loss on state fractions (w_s (g - mu)^2), it has no factor 1/2.\n"
-        "The reported loss, lower bound and gap include it.",
+        "The reported loss, lower bound and gap include it. exact_pins: the node_penalty entries with weight > 0 are\n"
+        "hard constraints f_node = target instead (pins_infeasible is set if they admit no solution).",
         py::arg("parent"),
         py::arg("states"),
         py::arg("multiplicity"),
@@ -510,7 +624,8 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("anderson_memory") = 10,
         py::arg("anderson_reg") = 1e-10,
         py::arg("initial_usages") = std::nullopt,
-        py::arg("node_penalty") = std::vector<std::tuple<int, double, double>>()
+        py::arg("node_penalty") = std::vector<std::tuple<int, double, double>>(),
+        py::arg("exact_pins") = false
     );
 
     m.def(
@@ -546,5 +661,38 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("warm_prox") = true,
         py::arg("anderson_memory") = 10,
         py::arg("anderson_reg") = 1e-10
+    );
+
+    m.def(
+        "regress_copy_number_pinned", &regress_copy_number_pinned,
+        "Many independent pinned fastppm-CN solves in one call: for each tree (one segment under one segment tree,\n"
+        "all P samples) and each sample p, regress_copy_number on the segment with the rows of positive total in p,\n"
+        "data-free nodes contracted, and node_penalty (pin_nodes[c], targets[c, p], pin_weight) for every c (see\n"
+        "Solvers/CopyNumberADMM/Pinned.h). Each tree is a dict: parent (k,), states (k pairs), multiplicity (n, k),\n"
+        "variant and total (n, P), mu_states (pairs), mu (len(mu_states), P), mean_copy_number (P,), weight,\n"
+        "pin_nodes (K,). targets is (K, P). initial_usages: optional list with, per tree, None or a (k, P) array of\n"
+        "usages to warm start from. Returns frequencies and usages (lists of (k, P) arrays over all nodes; usages\n"
+        "0 on contracted nodes), loss, iterations, converged, kept (T, P), run_ms, solve_ms. The GIL is released;\n"
+        "threads > 1 solves the T x P problems in parallel (results do not depend on threads). exact_pins: the pins\n"
+        "are hard constraints f = target (no penalty rows); a problem whose pins are infeasible or that does not\n"
+        "converge in exact_max_iterations is solved with the penalty instead (fallback (T, P): 1 not converged, 2 infeasible pins); loss is then\n"
+        "the loss without the pin term.",
+        py::arg("trees"),
+        py::arg("targets"),
+        py::arg("pin_weight") = 1e7,
+        py::arg("initial_usages") = std::nullopt,
+        py::arg("threads") = 1,
+        py::arg("rho") = 100.0,
+        py::arg("kappa") = -1.0,
+        py::arg("eps") = 1.0,
+        py::arg("max_iterations") = 100000,
+        py::arg("check_every") = 10,
+        py::arg("polish_steps") = 1,
+        py::arg("alpha") = 1.6,
+        py::arg("warm_prox") = true,
+        py::arg("anderson_memory") = 10,
+        py::arg("anderson_reg") = 1e-10,
+        py::arg("exact_pins") = false,
+        py::arg("exact_max_iterations") = 5000
     );
 }
