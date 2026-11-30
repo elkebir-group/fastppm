@@ -622,8 +622,18 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         return d;
     };
 
-    // Dilution (25).
-    auto dilute = [&](const std::vector<double>& f) {
+    // Dilution (25), of f with its usages first clipped at 0 and rescaled (each component to its mass with exact
+    // pins). The f-update returns frequencies that satisfy the sum condition only up to rounding (the tree solver
+    // divides by weights sigma that can span many orders of magnitude), so the clip makes the point whose loss is
+    // the upper bound exactly feasible; it moves f only by that rounding.
+    auto dilute = [&](const std::vector<double>& f_in) {
+        std::vector<double> f(f_in);
+        {
+            std::vector<double> u = u_from_f(f);
+            bool neg = false;
+            for (double& x : u) if (!(x >= 0.0)) { x = 0.0; neg = true; }
+            if (neg) { normalize_u(u); f = f_from_u(u); }
+        }
         E.multiply(f, Ef_buf);
         double theta = 1.0;
         if (exact) {  // toward f0 (every component's mass on its head), which keeps the pins
@@ -727,6 +737,39 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     // an infinite loss (variant reads at frequency 0, or reference reads at VAF 1) makes the pins infeasible.
     std::vector<int> const_rows;
     if (exact) {
+        // Every SNV row ranges over an interval on the pinned polytope: with P_i(x) the sum of e_iv over the
+        // ancestors-or-self v of x, E_i f = sum_x u_x P_i(x), and the usages of a component sum to its mass, so
+        // E_i f lies in [sum_c m_c min_{x in c} P_i(x), sum_c m_c max_{x in c} P_i(x)]. If that interval misses
+        // the VAFs of finite loss (variant reads and E_i f <= 0 throughout, or reference reads and E_i f >=
+        // hat c_i throughout), the loss is infinite at every point that keeps the pins: the pins are infeasible.
+        // (This covers the constant rows below; rows that are each finite somewhere but not all at one point
+        // are not detected here: ADMM then ends with an infinite loss and converged false.)
+        std::vector<double> Ppath(k), lo_c(comps.size()), hi_c(comps.size());
+        for (int i = 0; i < n; ++i) {
+            if (E.ptr[i] == E.ptr[i + 1]) continue;  // E_i f = 0: the loss is finite only without variant reads,
+                                                     // which the preparation enforces
+            std::fill(Ppath.begin(), Ppath.end(), 0.0);
+            for (int p = E.ptr[i]; p < E.ptr[i + 1]; ++p) Ppath[E.idx[p]] = E.val[p];
+            for (int j = 1; j < k; ++j) Ppath[preorder[j]] += Ppath[parent[preorder[j]]];
+            std::fill(lo_c.begin(), lo_c.end(), INF);
+            std::fill(hi_c.begin(), hi_c.end(), -INF);
+            for (int v = 0; v < k; ++v) {
+                lo_c[comp_idx[v]] = std::min(lo_c[comp_idx[v]], Ppath[v]);
+                hi_c[comp_idx[v]] = std::max(hi_c[comp_idx[v]], Ppath[v]);
+            }
+            double ylo = 0.0, yhi = 0.0;
+            for (size_t c = 0; c < comps.size(); ++c) {
+                if (!(mass[c] > 0.0)) continue;
+                ylo += mass[c] * lo_c[c];
+                yhi += mass[c] * hi_c[c];
+            }
+            if ((variant[i] > 0 && !(yhi > 0.0)) || (total[i] > variant[i] && !(ylo < chat[i]))) {
+                Result bad;
+                bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
+                bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;
+                return bad;
+            }
+        }
         std::vector<char> fixed(k, 0);
         for (int v = 0; v < k; ++v) fixed[v] = head[v] == v || !(mass[comp_idx[v]] > 0.0);
         for (int i = 0; i < n; ++i) {

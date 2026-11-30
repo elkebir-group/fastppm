@@ -602,7 +602,8 @@ PYBIND11_MODULE(fastppm, m) {
         "(node, target, weight) with weight >= 0 adding sum_j weight_j (f_{node_j} - target_j)^2 to the loss, where\n"
         "f_v is the frequency of node v; like the loss on state fractions (w_s (g - mu)^2), it has no factor 1/2.\n"
         "The reported loss, lower bound and gap include it. exact_pins: the node_penalty entries with weight > 0 are\n"
-        "hard constraints f_node = target instead (pins_infeasible is set if they admit no solution).",
+        "hard constraints f_node = target instead (pins_infeasible is set if they admit no solution\n"
+        "or force an infinite loss).",
         py::arg("parent"),
         py::arg("states"),
         py::arg("multiplicity"),
