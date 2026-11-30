@@ -15,8 +15,10 @@ namespace L2Solver {
      *
      * By default the root frequency is at most 1 (the root price alpha_0 is
      * clamped at 0). With set_fix_root_frequency(true), the root frequency is
-     * exactly 1: the root's target and weight are then ignored (they only add a
-     * constant to the objective) and the root's children share a total of 1.
+     * exactly 1: the root's target and weight then do not affect the
+     * frequencies, and the root's children share a total of 1. The objective
+     * still includes the root's term w_root (1 - fhat_root)^2, a constant, so
+     * that it is sum_i w_i (f_i - fhat_i)^2 at the returned f in both modes.
      *
      * T is the scalar type; Solver = BasicSolver<float> is the original solver.
      *

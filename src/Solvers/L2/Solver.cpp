@@ -56,8 +56,8 @@ namespace L2Solver {
                 alpha_0 = (1.0 - cs[i - 1]) / f.slopes[i - 1] + f.breakpoints[i - 1];
             }
 
-            // f_root <= 1 needs alpha_0 >= 0; f_root = 1 leaves alpha_0 free
-            if (!fix_root_frequency) alpha_0 = std::max(T(0), alpha_0);
+            // f_root <= 1: its multiplier alpha_0 is nonnegative (f_root = 1 is handled by solve_fixed_root)
+            alpha_0 = std::max(T(0), alpha_0);
             obj += f(alpha_0, cs) - alpha_0;
             backtrack(alpha_0, j);
         }
@@ -66,9 +66,10 @@ namespace L2Solver {
     }
 
     /*
-     * Fixed root frequency (f_root = 1): the root is not a variable, so its target and weight play no part.
-     * The problem is the one of the subtrees of the root's children under the single constraint that their
-     * frequencies sum to at most 1. Its multiplier alpha >= 0 maximizes G(alpha) - alpha, where G = gs[root]
+     * Fixed root frequency (f_root = 1): the root is not a variable, so its target and weight do not affect the
+     * frequencies; they only add the constant w_root (1 - fhat_root)^2 to the returned objective. The problem
+     * is the one of the subtrees of the root's children under the single constraint that their frequencies
+     * sum to at most 1. Its multiplier alpha >= 0 maximizes G(alpha) - alpha, where G = gs[root]
      * is the sum of the children's dual functions and G'(alpha) (nonincreasing, piecewise linear, 0 for large
      * alpha) is the sum of the children's frequencies given alpha: alpha = 0 if G'(0) <= 1, else G'(alpha) = 1.
      *
@@ -92,16 +93,26 @@ namespace L2Solver {
                 // the first piece p >= p0 whose right end (b_p, or +inf) has G' <= 1; G' = 1 inside it
                 size_t p = p0;
                 while (p < nb && cs[p] > 1) ++p;
-                const T m = g.slope(p);
                 const T lo = p == 0 ? T(0) : std::max(T(0), g.breakpoints[p - 1]);
-                const T hi = p < nb ? g.breakpoints[p] : std::numeric_limits<T>::infinity();
-                if (m < 0) {
-                    alpha = p == 0 ? (1 - g.c0) / m : g.breakpoints[p - 1] + (1 - cs[p - 1]) / m;
+                if (p == nb && nb > 0) {
+                    // Past the last breakpoint every child's frequency is 0, so G' = 0 there exactly and the
+                    // crossing G' = 1 lies at or before it: G' > 1 at the last breakpoint is rounding in the
+                    // accumulated intercepts. Extrapolating the last piece would give a huge or infinite alpha,
+                    // at which the backtrack's (alpha_c - gamma) cancels and the children come back at their
+                    // targets. The last breakpoint is the smallest alpha at which every child is at 0 in exact
+                    // arithmetic, so it keeps the sum condition (at the cost of optimality, already lost).
+                    alpha = lo;
                 } else {
-                    alpha = hi;  // no decrease inside the piece: only its right end can reach 1
+                    const T m = g.slope(p);
+                    const T hi = p < nb ? g.breakpoints[p] : std::numeric_limits<T>::infinity();
+                    if (m < 0) {
+                        alpha = p == 0 ? (1 - g.c0) / m : g.breakpoints[p - 1] + (1 - cs[p - 1]) / m;
+                    } else {
+                        alpha = hi;  // no decrease inside the piece: only its right end can reach 1
+                    }
+                    alpha = std::min(std::max(alpha, lo), hi);
+                    if (!std::isfinite(alpha)) alpha = lo;
                 }
-                alpha = std::min(std::max(alpha, lo), hi);
-                if (!std::isfinite(alpha)) alpha = lo;  // G' is 0 for large alpha, so only by rounding
             }
         }
         alphas[j][r] = alpha;
