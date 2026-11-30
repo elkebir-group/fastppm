@@ -15,7 +15,10 @@ namespace L2Solver {
      *
      * By default the root frequency is at most 1 (the root price alpha_0 is
      * clamped at 0). With set_fix_root_frequency(true), the root frequency is
-     * exactly 1 and alpha_0 is free.
+     * exactly 1: the root's target and weight then do not affect the
+     * frequencies, and the root's children share a total of 1. The objective
+     * still includes the root's term w_root (1 - fhat_root)^2, a constant, so
+     * that it is sum_i w_i (f_i - fhat_i)^2 at the returned f in both modes.
      *
      * T is the scalar type; Solver = BasicSolver<float> is the original solver.
      *
@@ -52,7 +55,9 @@ namespace L2Solver {
 
             /* Backtracks to compute the dual
              * variables for sample j */
-            void backtrack(T alpha_0, int j);
+            void backtrack(T alpha_0, int j, bool root_done = false);
+            /* The row j with the root frequency fixed at 1; returns its objective. */
+            T solve_fixed_root(int j);
         public:
             T objective;
             std::vector<std::vector<T>> frequencies;

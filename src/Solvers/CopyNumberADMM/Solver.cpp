@@ -297,6 +297,11 @@ struct PreparedSolver::Impl {
         std::unique_ptr<L2Solver::BasicSolver<double>> solver;
     };
     std::vector<Comp> comps;
+    // per SNV row i, for each component c on which P_i is not identically 0: c and the min and max of P_i over
+    // its nodes (P_i(x) = sum of e_iv over the ancestors-or-self v of x), in CSR form; independent of the pins'
+    // values, so the run's pinned-interval check needs only the masses
+    std::vector<int> pin_iv_ptr, pin_iv_comp;
+    std::vector<double> pin_iv_lo, pin_iv_hi;
 
     Impl(const Instance& in, const Options& opt);
     Result run(const std::vector<double>& pen_targets, const Options& opt);
@@ -464,6 +469,30 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
             if (head[v] == v) { comp_of[v] = static_cast<int>(comps.size()); comps.emplace_back(); comps.back().h = v; }
             comps[comp_of[head[v]]].nodes.push_back(v);
         }
+        {
+            const size_t nc = comps.size();
+            std::vector<double> Ppath(k), lo_c(nc), hi_c(nc);
+            pin_iv_ptr.assign(1, 0);
+            for (int i = 0; i < n; ++i) {
+                std::fill(Ppath.begin(), Ppath.end(), 0.0);
+                for (int p = E.ptr[i]; p < E.ptr[i + 1]; ++p) Ppath[E.idx[p]] = E.val[p];
+                for (int j = 1; j < k; ++j) Ppath[preorder[j]] += Ppath[parent[preorder[j]]];
+                std::fill(lo_c.begin(), lo_c.end(), INF);
+                std::fill(hi_c.begin(), hi_c.end(), -INF);
+                for (int v = 0; v < k; ++v) {
+                    const int c = comp_of[head[v]];
+                    lo_c[c] = std::min(lo_c[c], Ppath[v]);
+                    hi_c[c] = std::max(hi_c[c], Ppath[v]);
+                }
+                for (size_t c = 0; c < nc; ++c) {
+                    if (lo_c[c] == 0.0 && hi_c[c] == 0.0) continue;
+                    pin_iv_comp.push_back(static_cast<int>(c));
+                    pin_iv_lo.push_back(lo_c[c]);
+                    pin_iv_hi.push_back(hi_c[c]);
+                }
+                pin_iv_ptr.push_back(static_cast<int>(pin_iv_comp.size()));
+            }
+        }
         for (auto& c : comps) {
             if (c.nodes.size() < 2) continue;
             const int kc = static_cast<int>(c.nodes.size());
@@ -558,6 +587,11 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         if (!exact) {
             double total = 0.0;
             for (double x : u) total += x;
+            if (!(total > 0.0)) {  // nothing left to rescale: all mass on the root (as on a head below)
+                std::fill(u.begin(), u.end(), 0.0);
+                u[root] = 1.0;
+                return;
+            }
             for (double& x : u) x /= total;
             return;
         }
@@ -622,8 +656,22 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         return d;
     };
 
-    // Dilution (25).
-    auto dilute = [&](const std::vector<double>& f) {
+    // Dilution (25), of f with its usages first clipped at 0 and rescaled (each component to its mass with exact
+    // pins). The f-update returns frequencies that satisfy the sum condition only up to rounding (the tree solver
+    // divides by weights sigma that can span many orders of magnitude), so the clip makes the point whose loss is
+    // the upper bound exactly feasible; it moves f only by that rounding. A non-finite f is a numerical failure,
+    // not rounding: it is returned as NaN, so its loss is NaN and the run cannot report convergence on it.
+    auto dilute = [&](const std::vector<double>& f_in) {
+        std::vector<double> f(f_in);
+        for (double x : f) {
+            if (!std::isfinite(x)) return std::vector<double>(k, std::numeric_limits<double>::quiet_NaN());
+        }
+        {
+            std::vector<double> u = u_from_f(f);
+            bool neg = false;
+            for (double& x : u) if (x < 0.0) { x = 0.0; neg = true; }
+            if (neg) { normalize_u(u); f = f_from_u(u); }
+        }
         E.multiply(f, Ef_buf);
         double theta = 1.0;
         if (exact) {  // toward f0 (every component's mass on its head), which keeps the pins
@@ -727,6 +775,30 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     // an infinite loss (variant reads at frequency 0, or reference reads at VAF 1) makes the pins infeasible.
     std::vector<int> const_rows;
     if (exact) {
+        // Every SNV row ranges over an interval on the pinned polytope: with P_i(x) the sum of e_iv over the
+        // ancestors-or-self v of x, E_i f = sum_x u_x P_i(x), and the usages of a component sum to its mass, so
+        // E_i f lies in [sum_c m_c min_{x in c} P_i(x), sum_c m_c max_{x in c} P_i(x)]. If that interval misses
+        // the VAFs of finite loss (variant reads and E_i f <= 0 throughout, or reference reads and E_i f >=
+        // hat c_i throughout), the loss is infinite at every point that keeps the pins: the pins are infeasible.
+        // (This covers the constant rows below; rows that are each finite somewhere but not all at one point
+        // are not detected here: ADMM then ends with an infinite loss and converged false.)
+        for (int i = 0; i < n; ++i) {
+            if (E.ptr[i] == E.ptr[i + 1]) continue;  // E_i f = 0: the loss is finite only without variant reads,
+                                                     // which the preparation enforces
+            double ylo = 0.0, yhi = 0.0;  // components not listed have P_i = 0 throughout
+            for (int q = pin_iv_ptr[i]; q < pin_iv_ptr[i + 1]; ++q) {
+                const int c = pin_iv_comp[q];
+                if (!(mass[c] > 0.0)) continue;
+                ylo += mass[c] * pin_iv_lo[q];
+                yhi += mass[c] * pin_iv_hi[q];
+            }
+            if ((variant[i] > 0 && !(yhi > 0.0)) || (total[i] > variant[i] && !(ylo < chat[i]))) {
+                Result bad;
+                bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
+                bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;
+                return bad;
+            }
+        }
         std::vector<char> fixed(k, 0);
         for (int v = 0; v < k; ++v) fixed[v] = head[v] == v || !(mass[comp_idx[v]] > 0.0);
         for (int i = 0; i < n; ++i) {
