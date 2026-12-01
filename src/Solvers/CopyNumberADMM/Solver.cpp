@@ -144,27 +144,46 @@ static void binomial_prox_fast(int n, const double* r, const double* w, const do
     }
 }
 
-    // h_i(beta) = min over y in [0, c] of L_i(y) - beta y.
+    // The root in [0, c] of a x^2 + b x + cc = 0 (a != 0) that the caller knows to be the larger (`larger`) or the
+    // smaller of the two real roots, each root computed without cancellation (Numerical Recipes 5.6).
+    double quadratic_root(double a, double b, double cc, bool larger, double c) {
+        double disc = std::sqrt(std::max(b * b - 4.0 * a * cc, 0.0));
+        double q = -0.5 * (b + (b >= 0.0 ? disc : -disc));
+        double r1 = q / a, r2 = q != 0.0 ? cc / q : 0.0;
+        return std::clamp(larger ? std::max(r1, r2) : std::min(r1, r2), 0.0, c);
+    }
+
+    // h_i(beta) = min over y in [0, c] of L_i(y) - beta y, a term of the lower bound d(beta) (24).
+    // The minimizer y is evaluated together with its distance z = c - y to the upper end, and the loss as
+    // -v log(y / c) - (d - v) log(z / c): when y is within rounding of c (a large beta, or reference reads that are
+    // a rounding residue of real-valued reads, d - v ~ 1e-14 d), computing 1 - y / c from y loses every digit and
+    // can give log(0), a term +inf and a lower bound +inf that certifies any point. Each of y and z is taken from
+    // its own quadratic, whose small root is accurate; the smaller of the two fixes the other.
     double h_snv(double beta, double c, double v, double d) {
-        double y;
-        if (d == 0) {
-            y = beta > 0.0 ? c : 0.0;
-        } else if (v == 0) {
-            y = beta <= d / c ? 0.0 : c - d / beta;
-        } else if (v == d) {
-            y = beta >= -d / c ? c : -d / beta;
-        } else if (beta == 0.0) {
-            y = v * c / d;
-        } else {
-            // stationary point: beta y^2 + (d - beta c) y - v c = 0, a single root in (0, c)
-            double a = beta, b = d - beta * c, cc = -v * c;
-            double disc = std::sqrt(std::max(b * b - 4.0 * a * cc, 0.0));
-            double q = -0.5 * (b + (b >= 0.0 ? disc : -disc));
-            double r1 = q / a, r2 = q != 0.0 ? cc / q : 0.0;
-            y = a > 0.0 ? std::max(r1, r2) : std::min(r1, r2);
-            y = std::clamp(y, 0.0, c);
+        if (d == 0) return beta > 0.0 ? -beta * c : 0.0;  // y = c or 0, no loss
+        if (v == 0) {                                      // L = -d log(1 - y / c)
+            if (beta <= d / c) return 0.0;                 // y = 0
+            const double z = d / beta;
+            return -d * std::log(z / c) - beta * (c - z);
         }
-        return binomial_loss(y / c, v, d) - beta * y;
+        if (v == d) {                                      // L = -d log(y / c)
+            if (beta >= -d / c) return -beta * c;          // y = c
+            const double y = -d / beta;
+            return -d * std::log(y / c) - beta * y;
+        }
+        double y, z;
+        if (beta == 0.0) {
+            y = v * c / d;
+            z = (d - v) * c / d;
+        } else {
+            // stationary point: beta y^2 + (d - beta c) y - v c = 0, a single root in (0, c) (the larger root if
+            // beta > 0, when the other is negative; the smaller if beta < 0, when the other is above c), and in
+            // z = c - y: beta z^2 - (beta c + d) z + (d - v) c = 0, the roles of the two roots swapped
+            y = quadratic_root(beta, d - beta * c, -v * c, beta > 0.0, c);
+            z = quadratic_root(beta, -(beta * c + d), (d - v) * c, beta < 0.0, c);
+            if (y <= z) z = c - y; else y = c - z;
+        }
+        return -v * std::log(y / c) - (d - v) * std::log(z / c) - beta * y;
     }
 
     // Euclidean projection onto the probability simplex (Duchi et al. 2008).
@@ -648,12 +667,18 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             path[v] = psi[v] + (parent[v] < 0 ? 0.0 : path[parent[v]]);
             best = std::min(best, path[v]);
         }
-        if (!exact) return d + best;
-        // min of psi . f over the pinned polytope: sum over components of m_h times the smallest path sum in it
-        std::vector<double> mn(comps.size(), INF);
-        for (int v = 0; v < k; ++v) mn[comp_idx[v]] = std::min(mn[comp_idx[v]], path[v]);
-        for (size_t c = 0; c < comps.size(); ++c) if (mass[c] > 0.0) d += mass[c] * mn[c];
-        return d;
+        if (!exact) {
+            d += best;
+        } else {
+            // min of psi . f over the pinned polytope: sum over components of m_h times the smallest path sum in it
+            std::vector<double> mn(comps.size(), INF);
+            for (int v = 0; v < k; ++v) mn[comp_idx[v]] = std::min(mn[comp_idx[v]], path[v]);
+            for (size_t c = 0; c < comps.size(); ++c) if (mass[c] > 0.0) d += mass[c] * mn[c];
+        }
+        // d(beta) is finite for every beta (each term is the minimum of a proper convex function over a compact
+        // set); a non-finite value is a numerical failure (a log of 0 or an overflow), and +inf would certify any
+        // point: report no bound instead
+        return std::isfinite(d) ? d : -INF;
     };
 
     // Dilution (25), of f with its usages first clipped at 0 and rescaled (each component to its mass with exact
@@ -1006,7 +1031,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         prev_gap = std::isfinite(L) ? L - d : INF;
         if (opt.verbose) spdlog::info("iteration {}: loss {}, lower bound {}, gap {}", t, L, d, L - d);
         // L(u) is +inf while an SNV with v_i > 0 has y_i(u) = 0; never stop then
-        if (std::isfinite(L) && L - d <= opt.eps) { res.converged = true; break; }
+        if (std::isfinite(L) && std::isfinite(d) && L - d <= opt.eps) { res.converged = true; break; }
     }
 
     res.frequencies = fd;
