@@ -144,6 +144,30 @@ static void binomial_prox_fast(int n, const double* r, const double* w, const do
     }
 }
 
+// The fast path of the y-update for the rows with the extended loss (binomial_prox_fast for the read-error loss), from the
+// previous value of each row (NaN: none). Row i has rate e[i] and tangent point tp[i] (Instance::error_threshold). A
+// row is done if it started, has a positive tangent point and its last step was at most 1e-8 of the smaller argument
+// of phi (which is at least the tangent point); every other row is redone by err_prox.
+static void err_prox_fast(int n, const double* r, const double* w, const double* v, const double* dv, const double* e,
+                          const double* tp, const double* p0, double* p, unsigned char* done) {
+    for (int i = 0; i < n; ++i) {
+        const double ei = e[i], ti = tp[i], a = 1.0 - 2.0 * ei;
+        const bool started = p0[i] == p0[i];
+        double x = started ? p0[i] : w[i], step = 1.0, tmin = 0.0;
+        for (int it = 0; it < kNewtonSteps; ++it) {
+            const double t1 = ei + a * x, t2 = ei + a * (1.0 - x);
+            const double s1 = std::max(t1, ti), s2 = std::max(t2, ti);
+            const double phi = r[i] * (x - w[i]) - v[i] * a / s1 + dv[i] * a / s2;
+            const double dphi = r[i] + (t1 > ti ? v[i] * a * a / (s1 * s1) : 0.0) + (t2 > ti ? dv[i] * a * a / (s2 * s2) : 0.0);
+            step = phi / dphi;
+            x -= step;
+            tmin = std::min(s1, s2);
+        }
+        p[i] = x;
+        done[i] = started && ti > 0.0 && std::abs(step) <= 1e-8 * tmin;
+    }
+}
+
     // The root in [0, c] of a x^2 + b x + cc = 0 (a != 0) that the caller knows to be the larger (`larger`) or the
     // smaller of the two real roots, each root computed without cancellation (Numerical Recipes 5.6).
     double quadratic_root(double a, double b, double cc, bool larger, double c) {
@@ -184,6 +208,87 @@ static void binomial_prox_fast(int n, const double* r, const double* w, const do
             if (y <= z) z = c - y; else y = c - z;
         }
         return -v * std::log(y / c) - (d - v) * std::log(z / c) - beta * y;
+    }
+
+    // The read-error model (Instance::error_rate e, Instance::error_threshold tau > 0), in the scaled variable
+    // p = y / hat c:
+    //   L(p) = v phi(e + a p) + (d - v) phi(e + a (1 - p)),  a = 1 - 2 e,
+    // phi(t) = -log t for t >= tau and its tangent at tau, -log tau - (t - tau) / tau, below. The two arguments sum to
+    // 1 and at most one is below tau (tau < 1/2), so L is the binomial loss of the probability e + a p where both
+    // arguments are at least tau (with tau = e: on [0, 1]) and linear in the term that left it outside; finite,
+    // convex and C^1 on R, with |L'| <= d a / tau. e = 0 and tau > 0 continue the binomial loss of p itself.
+    inline double nlog_ext(double t, double tau) { return t >= tau ? -std::log(t) : -std::log(tau) - (t - tau) / tau; }
+
+    double err_loss(double p, double v, double d, double e, double tau) {
+        const double a = 1.0 - 2.0 * e;
+        double L = 0.0;
+        if (v != 0.0) L += v * nlog_ext(e + a * p, tau);
+        if (d - v != 0.0) L += (d - v) * nlog_ext(e + a * (1.0 - p), tau);
+        return L;
+    }
+
+    // dL/dp
+    inline double err_dloss(double p, double v, double d, double e, double tau) {
+        const double a = 1.0 - 2.0 * e;
+        return -v * a / std::max(e + a * p, tau) + (d - v) * a / std::max(e + a * (1.0 - p), tau);
+    }
+
+    // d^2L/dp^2 (the one-sided value at the kinks, where an argument equals tau and L is not twice differentiable)
+    inline double err_d2loss(double p, double v, double d, double e, double tau) {
+        const double a = 1.0 - 2.0 * e, t1 = e + a * p, t2 = e + a * (1.0 - p);
+        return (t1 > tau ? v * a * a / (t1 * t1) : 0.0) + (t2 > tau ? (d - v) * a * a / (t2 * t2) : 0.0);
+    }
+
+    // argmin over p in R of L(p) + r/2 (p - w)^2 (the y-update of a row with tangent point tau > 0): safeguarded
+    // Newton on the derivative, which is increasing; the root lies within d a / (tau r) of w. `start`: the previous
+    // iterate, NaN if none.
+    double err_prox(double r, double w, double v, double d, double e, double tau, double start) {
+        if (d == 0) return w;
+        const double G = d * (1.0 - 2.0 * e) / tau;
+        double lo = w - G / r, hi = w + G / r;
+        double p = std::clamp(start == start ? start : w, lo, hi);
+        for (int it = 0; it < 200; ++it) {
+            const double g = r * (p - w) + err_dloss(p, v, d, e, tau);
+            if (g > 0.0) hi = p; else if (g < 0.0) lo = p; else return p;
+            double next = p - g / (r + err_d2loss(p, v, d, e, tau));
+            if (!(next > lo && next < hi)) next = 0.5 * (lo + hi);
+            if (std::abs(next - p) <= 1e-15 * std::max(1.0, std::abs(p))) return next;
+            p = next;
+        }
+        return p;
+    }
+
+    // h_i(beta) for a row with tangent point tau > 0: the minimum over y in [ylo, yhi] of L(y) - beta y. L is finite
+    // on R, so the minimum is over an interval that holds every value E_i f takes on the feasible set (the smallest
+    // and largest multiplicity of the row over the clones, or its range on the pinned polytope with exact pins).
+    // L' is continuous and nondecreasing: the minimizer is an end of the interval or the stationary point, which
+    // has a closed form in each of the three pieces of L (the argument e + a p below tau, both at least tau, the
+    // argument e + a (1 - p) below tau).
+    double h_snv_err(double beta, double c, double v, double d, double e, double tau, double ylo, double yhi) {
+        const double plo = ylo / c, phi = std::max(yhi / c, plo), b = beta * c;
+        auto val = [&](double p) { return err_loss(p, v, d, e, tau) - b * p; };
+        if (err_dloss(plo, v, d, e, tau) - b >= 0.0) return val(plo);
+        if (err_dloss(phi, v, d, e, tau) - b <= 0.0) return val(phi);
+        const double a = 1.0 - 2.0 * e, dv = d - v;
+        const double p0 = (tau - e) / a, p1 = (1.0 - tau - e) / a;  // the kinks: e + a p0 = tau, e + a (1 - p1) = tau
+        double p;
+        if (err_dloss(p0, v, d, e, tau) - b > 0.0) {         // p < p0: dv a / (e + a (1 - p)) = b + v a / tau
+            p = 1.0 - (dv * a / (b + v * a / tau) - e) / a;
+        } else if (err_dloss(p1, v, d, e, tau) - b < 0.0) {  // p > p1: v a / (e + a p) = dv a / tau - b
+            p = (v * a / (dv * a / tau - b) - e) / a;
+        } else {  // x = e + a p in [tau, 1 - tau]: -v a / x + dv a / (1 - x) = b, i.e. b x^2 + (a d - b) x - a v = 0
+            double x;
+            if (b == 0.0) x = v / d;
+            else if (v == 0.0) x = 1.0 - a * dv / b;
+            else if (dv == 0.0) x = -a * v / b;
+            else {
+                x = quadratic_root(b, a * d - b, -a * v, b > 0.0, 1.0);
+                const double z = quadratic_root(b, -(b + a * d), a * dv, b < 0.0, 1.0);
+                if (x > z) x = 1.0 - z;
+            }
+            p = (std::clamp(x, tau, 1.0 - tau) - e) / a;
+        }
+        return val(std::clamp(p, plo, phi));
     }
 
     // Euclidean projection onto the probability simplex (Duchi et al. 2008).
@@ -321,6 +426,11 @@ struct PreparedSolver::Impl {
     // values, so the run's pinned-interval check needs only the masses
     std::vector<int> pin_iv_ptr, pin_iv_comp;
     std::vector<double> pin_iv_lo, pin_iv_hi;
+    // read-error model (Instance::error_rate, error_threshold): the rate and the tangent point of every SNV row, and
+    // the smallest and largest multiplicity of every row over the clones (the range of E_i f on the sum-condition
+    // polytope, E_i f = sum_x u_x m_i(x)); a row has the extended loss iff its tangent point is positive
+    bool any_err = false;
+    std::vector<double> er, et, row_mlo, row_mhi;
 
     Impl(const Instance& in, const Options& opt);
     Result run(const std::vector<double>& pen_targets, const Options& opt);
@@ -334,6 +444,37 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     parent = in.parent;
     variant = in.variant;
     total = in.total;
+    if (!in.error_rate.empty() || !in.error_threshold.empty()) {
+        const size_t nr = in.multiplicity.size();
+        auto per_row = [&](const std::vector<double>& x, const char* name) {
+            if (x.size() != 1 && x.size() != nr)
+                throw std::invalid_argument(std::string(name) + " must have one entry or one per SNV row");
+            for (double e : x)
+                if (!(e >= 0.0 && e < 0.5)) throw std::invalid_argument(std::string(name) + " must be in [0, 1/2)");
+            std::vector<double> out(nr);
+            for (size_t i = 0; i < nr; ++i) out[i] = x[x.size() == 1 ? 0 : i];
+            return out;
+        };
+        er = in.error_rate.empty() ? std::vector<double>(nr, 0.0) : per_row(in.error_rate, "error_rate");
+        et = in.error_threshold.empty() ? er : per_row(in.error_threshold, "error_threshold");
+        for (size_t i = 0; i < nr; ++i) {
+            if (er[i] > 0.0 && !(et[i] > 0.0))
+                throw std::invalid_argument("error_threshold must be positive on every row with a positive error_rate");
+            any_err = any_err || et[i] > 0.0;
+        }
+        if (any_err) {
+            row_mlo.resize(nr);
+            row_mhi.resize(nr);
+            for (size_t i = 0; i < nr; ++i) {
+                const auto& m = in.multiplicity[i];
+                row_mlo[i] = m.empty() ? 0.0 : *std::min_element(m.begin(), m.end());
+                row_mhi[i] = m.empty() ? 0.0 : *std::max_element(m.begin(), m.end());
+            }
+        } else {
+            er.clear();
+            et.clear();
+        }
+    }
 
     std::vector<std::vector<int>> children(k);
     for (int v = 0; v < k; ++v) {
@@ -553,6 +694,10 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     // mass m_h of each component (the sum of the usages of its nodes)
     std::vector<double> tpin(k, 0.0), Pfix(k, 0.0), mass(comps.size(), 0.0), f0, Ef0;
     std::vector<int> comp_idx(k, -1);
+    // read-error rows: the interval of y_i over which h_i minimizes (the range of E_i f on the feasible set)
+    std::vector<double> ylo_e, yhi_e;
+    if (any_err) { ylo_e = row_mlo; yhi_e = row_mhi; }
+    auto is_err = [&](int i) { return any_err && et[i] > 0.0; };
     if (exact) {
         std::vector<char> pinned(k, 0);
         for (size_t j = 0; j < pin_entry.size(); ++j)
@@ -640,7 +785,9 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     auto loss = [&](const std::vector<double>& f) {
         E.multiply(f, Ef_buf);
         double L = 0.0;
-        for (int i = 0; i < n; ++i) L += binomial_loss(Ef_buf[i] / chat[i], variant[i], total[i]);
+        for (int i = 0; i < n; ++i)
+            L += is_err(i) ? err_loss(Ef_buf[i] / chat[i], variant[i], total[i], er[i], et[i])
+                           : binomial_loss(Ef_buf[i] / chat[i], variant[i], total[i]);
         for (int r = n; r < rows; ++r) L += wrow[r - n] * (Ef_buf[r] - mu[r - n]) * (Ef_buf[r] - mu[r - n]);
         return L;
     };
@@ -649,7 +796,9 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     std::vector<double> psi(k), path(k), gs;
     auto dual_value = [&](const std::vector<double>& beta) {
         double d = 0.0;
-        for (int i = 0; i < n; ++i) d += h_snv(beta[i], chat[i], variant[i], total[i]);
+        for (int i = 0; i < n; ++i)
+            d += is_err(i) ? h_snv_err(beta[i], chat[i], variant[i], total[i], er[i], et[i], ylo_e[i], yhi_e[i])
+                           : h_snv(beta[i], chat[i], variant[i], total[i]);
         for (int s = 0; s < ell; ++s) {
             gs.assign(seg_start[s + 1] - seg_start[s], 0.0);
             for (int r = seg_start[s]; r < seg_start[s + 1]; ++r) gs[r - seg_start[s]] = mu[r - n] + beta[r] / (2.0 * wrow[r - n]);
@@ -701,14 +850,14 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         double theta = 1.0;
         if (exact) {  // toward f0 (every component's mass on its head), which keeps the pins
             for (int i = 0; i < n; ++i) {
-                if (Ef_buf[i] > chat[i]) theta = Ef0[i] >= chat[i] ? 0.0 : std::min(theta, (chat[i] - Ef0[i]) / (Ef_buf[i] - Ef0[i]));
+                if (Ef_buf[i] > chat[i] && !is_err(i)) theta = Ef0[i] >= chat[i] ? 0.0 : std::min(theta, (chat[i] - Ef0[i]) / (Ef_buf[i] - Ef0[i]));
             }
             std::vector<double> fd(f);
             for (int v = 0; v < k; ++v) fd[v] = theta * f[v] + (1.0 - theta) * f0[v];
             return fd;
         }
         for (int i = 0; i < n; ++i) {
-            if (Ef_buf[i] > 0.0) theta = std::min(theta, chat[i] / Ef_buf[i]);
+            if (Ef_buf[i] > 0.0 && !is_err(i)) theta = std::min(theta, chat[i] / Ef_buf[i]);
         }
         std::vector<double> fd(f);
         for (double& x : fd) x *= theta;
@@ -727,6 +876,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         E.multiply(f, Ef_buf);
         for (int i = 0; i < n; ++i) {
             double y = Ef_buf[i];
+            if (is_err(i)) { grow[i] = err_dloss(y / chat[i], variant[i], total[i], er[i], et[i]) / chat[i]; continue; }
             // a term without reads contributes nothing (avoids 0/0 when y_i = 0 or y_i = hat c_i)
             grow[i] = (variant[i] > 0 ? -variant[i] / y : 0.0) +
                       (total[i] > variant[i] ? (total[i] - variant[i]) / (chat[i] - y) : 0.0);
@@ -785,6 +935,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     if (!opt.initial_usages.empty()) {
         // lambda = grad L(E f) / rho: the y-update is then at its fixed point y = E f
         for (int i = 0; i < n; ++i) {
+            if (is_err(i)) { lam[i] = err_dloss(Ef[i] / chat[i], variant[i], total[i], er[i], et[i]) / chat[i] / rho[i]; continue; }
             // the VAF clipped to [1 / (2 (d + 1)), 1 - 1 / (2 (d + 1))], the resolution of the reads: a
             // clone whose starting usage is 0 would otherwise give a huge multiplier that ADMM cannot undo
             const double lo = 0.5 / (total[i] + 1.0);
@@ -808,14 +959,21 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         // (This covers the constant rows below; rows that are each finite somewhere but not all at one point
         // are not detected here: ADMM then ends with an infinite loss and converged false.)
         for (int i = 0; i < n; ++i) {
-            if (E.ptr[i] == E.ptr[i + 1]) continue;  // E_i f = 0: the loss is finite only without variant reads,
-                                                     // which the preparation enforces
+            if (E.ptr[i] == E.ptr[i + 1]) {  // E_i f = 0: the loss is finite only without variant reads,
+                if (is_err(i)) ylo_e[i] = yhi_e[i] = 0.0;  // which the preparation enforces
+                continue;
+            }
             double ylo = 0.0, yhi = 0.0;  // components not listed have P_i = 0 throughout
             for (int q = pin_iv_ptr[i]; q < pin_iv_ptr[i + 1]; ++q) {
                 const int c = pin_iv_comp[q];
                 if (!(mass[c] > 0.0)) continue;
                 ylo += mass[c] * pin_iv_lo[q];
                 yhi += mass[c] * pin_iv_hi[q];
+            }
+            if (is_err(i)) {  // finite everywhere: never infeasible; h_i minimizes over this range
+                ylo_e[i] = ylo;
+                yhi_e[i] = yhi;
+                continue;
             }
             if ((variant[i] > 0 && !(yhi > 0.0)) || (total[i] > variant[i] && !(ylo < chat[i]))) {
                 Result bad;
@@ -831,6 +989,11 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             for (int p = E.ptr[i]; p < E.ptr[i + 1] && c; ++p) c = E.val[p] == 0.0 || fixed[E.idx[p]];
             if (!c) continue;
             const double pi = Ef[i] / chat[i];
+            if (is_err(i)) {
+                lam[i] = err_dloss(pi, variant[i], total[i], er[i], et[i]) / chat[i] / rho[i];
+                const_rows.push_back(i);
+                continue;
+            }
             if ((variant[i] > 0 && !(pi > 0.0)) || (total[i] > variant[i] && !(pi < 1.0))) {
                 Result bad;
                 bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
@@ -850,6 +1013,8 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     std::vector<double> best_f;
     int t = 0;
     std::vector<double> pprev(n, -1.0);  // previous y_i / hat c_i, the start of the next y-update
+    if (any_err)  // rows with the extended loss: no previous value is NaN (any real p is a valid start)
+        for (int i = 0; i < n; ++i) if (et[i] > 0.0) pprev[i] = std::numeric_limits<double>::quiet_NaN();
     // the y-update in the variable p = y / hat c: argmin binomial_loss(p) + r/2 (p - w)^2 with
     // r = rho hat c^2 and w = z / hat c; r, v and d - v are fixed, w changes every iteration
     std::vector<double> prox_w(n), prox_p(n);
@@ -867,7 +1032,14 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     while (t < opt.max_iterations) {
         for (int r = 0; r < rows; ++r) z[r] = Ef[r] + lam[r];
         for (int i = 0; i < n; ++i) prox_w[i] = z[i] / chat[i];
-        if (opt.warm_prox) {
+        if (any_err) {
+            // rows with the extended loss by their own prox; the others (tangent point 0) by the safeguarded binomial prox
+            if (opt.warm_prox) err_prox_fast(n, prox_r.data(), prox_w.data(), prox_v.data(), prox_dv.data(), er.data(), et.data(), pprev.data(), prox_p.data(), prox_done.data());
+            for (int i = 0; i < n; ++i) {
+                if (et[i] > 0.0) pprev[i] = opt.warm_prox && prox_done[i] ? prox_p[i] : err_prox(prox_r[i], prox_w[i], variant[i], total[i], er[i], et[i], opt.warm_prox ? pprev[i] : std::numeric_limits<double>::quiet_NaN());
+                else pprev[i] = binomial_prox(prox_r[i], prox_w[i], variant[i], total[i], opt.warm_prox ? pprev[i] : -1.0);
+            }
+        } else if (opt.warm_prox) {
             binomial_prox_fast(n, prox_r.data(), prox_w.data(), prox_v.data(), prox_dv.data(), pprev.data(), prox_p.data(), prox_done.data());
             for (int i = 0; i < n; ++i) {
                 pprev[i] = prox_done[i] ? prox_p[i] : binomial_prox(prox_r[i], prox_w[i], variant[i], total[i], pprev[i]);

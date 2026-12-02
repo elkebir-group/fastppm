@@ -33,6 +33,7 @@ namespace CopyNumberADMM {
         std::vector<double> mean_copy_number;  // P
         double weight = 1.0;               // w of the squared loss on the state fractions
         std::vector<int> pin_nodes;        // K tree nodes
+        double error_rate = 0.0;           // Instance::error_rate of every SNV row (0: the binomial loss)
     };
 
     struct PinnedResult {

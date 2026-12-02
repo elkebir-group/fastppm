@@ -67,6 +67,7 @@ namespace {
             in.state_fractions[0].emplace_back(t.mu_states[s].first, t.mu_states[s].second, t.mu[s * P + p]);
         in.mean_copy_number = {t.mean_copy_number[p]};
         in.segment_weight = {t.weight};
+        if (t.error_rate > 0.0) in.error_rate = {t.error_rate};
         if (pin_weight > 0)
             for (size_t c = 0; c < t.pin_nodes.size(); ++c)
                 in.node_penalty.emplace_back(pos[t.pin_nodes[c]], targets[c * P + p], pin_weight);
@@ -91,6 +92,7 @@ namespace {
         if (t.pin_nodes.size() != K) throw std::invalid_argument("pinned tree: pin_nodes must have K entries");
         for (int x : t.pin_nodes)
             if (x < 0 || x >= k) throw std::invalid_argument("pinned tree: pin node out of range");
+        if (!(t.error_rate >= 0.0 && t.error_rate < 0.5)) throw std::invalid_argument("pinned tree: error_rate must be in [0, 1/2)");
     }
 }
 

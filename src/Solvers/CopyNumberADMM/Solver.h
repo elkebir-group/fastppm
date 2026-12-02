@@ -32,6 +32,18 @@ namespace CopyNumberADMM {
         // (v_j, t_j, w_j) with w_j >= 0 (same convention as the loss on state fractions: no factor 1/2).
         // f_v is the row e_v of the event matrix E, so each entry is one more squared-loss row.
         std::vector<std::tuple<int, double, double>> node_penalty;
+        // read-error model (default empty: error rate 0 on every SNV row, the loss above). With error rate e > 0 a
+        // read shows the variant with probability p = e + (1 - 2 e) y / hat c, and each of -log p and -log(1 - p) is
+        // continued below e by its tangent at e: the loss of the row is then finite, convex and C^1 on all of R and
+        // equals the binomial loss of p on 0 <= y <= hat c (where p lies in [e, 1 - e]). One entry: the rate of every
+        // SNV row; n entries: one per SNV row (0 keeps the row's binomial loss with domain [0, hat c]). 0 <= e < 1/2.
+        std::vector<double> error_rate;
+        // the point tau below which -log is continued by its tangent (default empty: tau = error_rate on every row).
+        // One entry or one per SNV row, 0 <= tau < 1/2, positive where error_rate is. A row with tau > 0 has the loss
+        // v phi(e + (1 - 2e) y / hat c) + (d - v) phi(e + (1 - 2e) (1 - y / hat c)), phi = -log continued below tau by
+        // its tangent at tau: finite, convex and C^1 on R. With e = 0 and tau > 0 it continues the binomial loss of
+        // y / hat c itself (equal to it where both arguments are at least tau); tau = 0 (with e = 0) keeps it.
+        std::vector<double> error_threshold;
     };
 
     struct Options {
@@ -57,7 +69,8 @@ namespace CopyNumberADMM {
         // component by component and the lower bound minimizes over it. If the pins are infeasible (a pinned
         // node's target below the sum of its pinned descendants' next to it), or if some SNV row has an infinite
         // loss at every point that keeps them (its E_i f confined to <= 0 with variant reads, or to >= hat c_i with
-        // reference reads), run returns at once with pins_infeasible set. Fixed when the solver is prepared.
+        // reference reads), run returns at once with pins_infeasible set (a row with a positive error_threshold has a
+        // finite loss everywhere and never makes the pins infeasible). Fixed when the solver is prepared.
         bool exact_pins = false;
     };
 
