@@ -8,8 +8,9 @@
 
 /*
  * fastppm-CN: linearized ADMM (Algorithm 1 of the fastppm-CN paper) for
- * copy-number-aware clonal regression with the binomial loss on SNVs and the
- * squared loss on copy-number state fractions.
+ * copy-number-aware clonal regression with the binomial loss on SNVs (or, per
+ * row, the read-error or beta-binomial loss: Instance::error_rate, precision) and
+ * the squared loss on copy-number state fractions.
  *
  * Clones are 0..k-1. Equation numbers refer to the paper.
  */
@@ -44,7 +45,30 @@ namespace CopyNumberADMM {
         // its tangent at tau: finite, convex and C^1 on R. With e = 0 and tau > 0 it continues the binomial loss of
         // y / hat c itself (equal to it where both arguments are at least tau); tau = 0 (with e = 0) keeps it.
         std::vector<double> error_threshold;
+        // beta-binomial loss (default empty: precision +inf on every SNV row, the binomial or read-error loss above).
+        // With a finite precision s > 0 the row's loss is minus the log of the beta-binomial pmf of v given d with
+        // mean p and precision s (Beta(s p, s (1 - p)) on the VAF), plus log binom(d, v):
+        //   -[lnGamma(s p + v) - lnGamma(s p)] - [lnGamma(s (1 - p) + d - v) - lnGamma(s (1 - p))]
+        //     + lnGamma(s + d) - lnGamma(s),
+        // p = e + (1 - 2 e) y / hat c with the row's error_rate e. The constant (the last two terms) makes it tend
+        // to the binomial loss -v log p - (d - v) log(1 - p) as s -> inf. Each bracket is convex in p; with a
+        // positive error_threshold tau it is continued below tau (in p, or in 1 - p) by its tangent, so the loss is
+        // finite, convex and C^1 on R; with tau = 0 the domain is 0 <= y <= hat c as for the binomial loss. One
+        // entry: the precision of every SNV row; n entries: one per SNV row. +inf (the sentinel) keeps the row's
+        // binomial or read-error loss bit-identical, so depth and BAF rows can keep it next to beta-binomial rows.
+        // A precision above kMaxPrecision is +inf (the two losses then agree to rounding wherever s p and s (1 - p)
+        // are far above d; above it s^2 in the second derivative would overflow).
+        std::vector<double> precision;
     };
+    constexpr double kMaxPrecision = 1e100;
+
+    // The SNV loss of one row in the scaled variable p = y / hat c (test access): value, first and second derivative
+    // (deriv 0, 1, 2), with precision s (+inf: the binomial or read-error loss), error rate e and tangent point tau.
+    double snv_row_loss(double p, double v, double d, double s, double e, double tau, int deriv);
+    // The y-update argmin_p L(p) + r/2 (p - w)^2 and the lower-bound term h_i(beta) (over [ylo, yhi] if tau > 0,
+    // else over [0, hat c]) of a beta-binomial row (s finite).
+    double snv_row_prox_bb(double r, double w, double v, double d, double s, double e, double tau);
+    double snv_row_h_bb(double beta, double c, double v, double d, double s, double e, double tau, double ylo, double yhi);
 
     struct Options {
         double rho = 100.0;      // penalty, the same for every row of E

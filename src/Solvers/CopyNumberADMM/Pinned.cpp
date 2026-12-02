@@ -68,6 +68,10 @@ namespace {
         in.mean_copy_number = {t.mean_copy_number[p]};
         in.segment_weight = {t.weight};
         if (t.error_rate > 0.0) in.error_rate = {t.error_rate};
+        if (!t.precision.empty()) {
+            const double s = t.precision[t.precision.size() == 1 ? 0 : p];
+            if (std::isfinite(s)) in.precision = {s};
+        }
         if (pin_weight > 0)
             for (size_t c = 0; c < t.pin_nodes.size(); ++c)
                 in.node_penalty.emplace_back(pos[t.pin_nodes[c]], targets[c * P + p], pin_weight);
@@ -93,6 +97,10 @@ namespace {
         for (int x : t.pin_nodes)
             if (x < 0 || x >= k) throw std::invalid_argument("pinned tree: pin node out of range");
         if (!(t.error_rate >= 0.0 && t.error_rate < 0.5)) throw std::invalid_argument("pinned tree: error_rate must be in [0, 1/2)");
+        if (!t.precision.empty() && t.precision.size() != 1 && static_cast<int>(t.precision.size()) != P)
+            throw std::invalid_argument("pinned tree: precision must have one entry or one per sample");
+        for (double s : t.precision)
+            if (!(s > 0.0)) throw std::invalid_argument("pinned tree: precision must be positive (+inf: the binomial loss)");
     }
 }
 

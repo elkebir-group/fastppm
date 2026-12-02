@@ -5,6 +5,7 @@
 #include "Solvers/CopyNumberADMM/Solver.h"
 #include "Solvers/CopyNumberADMM/Consensus.h"
 #include "Solvers/CopyNumberADMM/Pinned.h"
+#include "Solvers/PiecewiseLinear/Func.h"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -259,13 +260,31 @@ py::dict regress_read_counts(
 
 }
 
+// A single number: a Python int or float, a NumPy scalar (float32, int64, ...) or a 0-d array.
+static bool is_number(const py::handle& h) {
+    if (py::isinstance<py::float_>(h) || py::isinstance<py::int_>(h)) return true;
+    if (py::isinstance<py::array>(h)) return py::reinterpret_borrow<py::array>(h).ndim() == 0;
+    return !py::isinstance<py::sequence>(h) && py::hasattr(h, "__float__");
+}
+
 // Instance::error_rate (or error_threshold) from None (empty), a number (one value for every SNV row; 0: empty) or a
 // sequence (one per SNV row).
 static std::vector<double> error_rates(const py::handle& h) {
     if (h.is_none()) return {};
-    if (py::isinstance<py::float_>(h) || py::isinstance<py::int_>(h)) {
+    if (is_number(h)) {
         const double e = h.cast<double>();
         return e == 0.0 ? std::vector<double>() : std::vector<double>{e};
+    }
+    return h.cast<std::vector<double>>();
+}
+
+// Instance::precision from None (empty), a number (one value for every SNV row; +inf: empty) or a sequence (one per
+// SNV row; +inf entries keep the binomial loss of their rows).
+static std::vector<double> precisions(const py::handle& h) {
+    if (h.is_none()) return {};
+    if (is_number(h)) {
+        const double s = h.cast<double>();
+        return s == std::numeric_limits<double>::infinity() ? std::vector<double>() : std::vector<double>{s};
     }
     return h.cast<std::vector<double>>();
 }
@@ -295,7 +314,8 @@ py::dict regress_copy_number(
     const std::vector<std::tuple<int, double, double>>& node_penalty,
     bool exact_pins,
     const py::object& error_rate,
-    const py::object& error_threshold
+    const py::object& error_threshold,
+    const py::object& precision
 ) {
     // SNV inputs are NumPy arrays (lists are converted): one copy instead of a conversion per element
     if (multiplicity.ndim() != 2 || multiplicity.shape(1) != static_cast<py::ssize_t>(parent.size()))
@@ -320,7 +340,7 @@ py::dict regress_copy_number(
     CopyNumberADMM::Instance instance{parent, states, mult, vec(segment), var, tot, state_fractions,
                                       mean_copy_number.value_or(std::vector<double>()),
                                       segment_weight.value_or(std::vector<double>()), node_penalty,
-                                      error_rates(error_rate), error_rates(error_threshold)};
+                                      error_rates(error_rate), error_rates(error_threshold), precisions(precision)};
     CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, verbose, anderson_memory, anderson_reg, warm_prox, {}};
     if (initial_usages) options.initial_usages = *initial_usages;
     options.exact_pins = exact_pins;
@@ -386,6 +406,7 @@ CopyNumberADMM::Instance instance_from_dict(const py::dict& d) {
         inst.segment_weight = d["segment_weight"].cast<std::vector<double>>();
     if (d.contains("error_rate")) inst.error_rate = error_rates(d["error_rate"]);
     if (d.contains("error_threshold")) inst.error_threshold = error_rates(d["error_threshold"]);
+    if (d.contains("precision")) inst.precision = precisions(d["precision"]);
     return inst;
 }
 }
@@ -523,6 +544,7 @@ py::dict regress_copy_number_pinned(
         one = -1;
         t.pin_nodes = rows_of<int>(d["pin_nodes"], one, -1, "pin_nodes");
         if (d.contains("error_rate") && !d["error_rate"].is_none()) t.error_rate = d["error_rate"].cast<double>();
+        if (d.contains("precision")) t.precision = precisions(d["precision"]);
         (void)K;
     }
     std::vector<std::vector<double>> u0;
@@ -625,7 +647,13 @@ PYBIND11_MODULE(fastppm, m) {
         "their tangents, so the loss is finite on all of R (Instance::error_rate); 0 keeps the binomial loss.\n"
         "error_threshold (None: error_rate): the point tau below which -log is continued by its tangent, a number or one\n"
         "per row (0 <= tau < 1/2, positive where the rate is); a row with rate 0 and tau > 0 continues the binomial\n"
-        "loss of y / hat c itself (Instance::error_threshold).",
+        "loss of y / hat c itself (Instance::error_threshold).\n"
+        "precision (None: +inf): the beta-binomial loss, a number for every SNV row or one per row; with a finite\n"
+        "precision s > 0 the row's loss is minus the beta-binomial log pmf of v given d with mean p = e + (1 - 2e) y / hat c\n"
+        "and precision s, plus log binom(d, v) (it tends to the binomial loss as s -> inf); with tau > 0 each of its\n"
+        "two lnGamma differences is continued below tau by its tangent (Instance::precision). +inf keeps the row's\n"
+        "binomial or read-error loss bit-identical (the default); so does any precision above 1e100\n"
+        "(CopyNumberADMM::kMaxPrecision).",
         py::arg("parent"),
         py::arg("states"),
         py::arg("multiplicity"),
@@ -650,14 +678,15 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("node_penalty") = std::vector<std::tuple<int, double, double>>(),
         py::arg("exact_pins") = false,
         py::arg("error_rate") = py::none(),
-        py::arg("error_threshold") = py::none()
+        py::arg("error_threshold") = py::none(),
+        py::arg("precision") = py::none()
     );
 
     m.def(
         "regress_copy_number_consensus", &regress_copy_number_consensus,
         "Consensus ADMM over per-segment fastppm-CN solves for one sample (see Solvers/CopyNumberADMM/Consensus.h).\n"
         "instances: one dict per segment with the keys parent, states, multiplicity, segment, variant, total,\n"
-        "state_fractions (optional mean_copy_number, segment_weight, error_rate, error_threshold); node_of[s][c] is the node of cluster c in\n"
+        "state_fractions (optional mean_copy_number, segment_weight, error_rate, error_threshold, precision); node_of[s][c] is the node of cluster c in\n"
         "segment s. init_instances/init_nodes: unpenalized instances for the initialization and, per segment and\n"
         "cluster, the nodes whose frequencies sum to f_c (default: instances and node_of). z0 (K), u0 (S x K) and\n"
         "usages0 (per segment) warm start; max_iter caps the outer iterations. Results do not depend on threads.",
@@ -695,7 +724,8 @@ PYBIND11_MODULE(fastppm, m) {
         "data-free nodes contracted, and node_penalty (pin_nodes[c], targets[c, p], pin_weight) for every c (see\n"
         "Solvers/CopyNumberADMM/Pinned.h). Each tree is a dict: parent (k,), states (k pairs), multiplicity (n, k),\n"
         "variant and total (n, P), mu_states (pairs), mu (len(mu_states), P), mean_copy_number (P,), weight,\n"
-        "pin_nodes (K,) and optionally error_rate (a number, see regress_copy_number). targets is (K, P). initial_usages: optional list with, per tree, None or a (k, P) array of\n"
+        "pin_nodes (K,) and optionally error_rate (a number, see regress_copy_number) and precision (a number or one\n"
+        "per sample, P; +inf: the binomial loss; see regress_copy_number). targets is (K, P). initial_usages: optional list with, per tree, None or a (k, P) array of\n"
         "usages to warm start from. Returns frequencies and usages (lists of (k, P) arrays over all nodes; usages\n"
         "0 on contracted nodes), loss, iterations, converged, kept (T, P), run_ms, solve_ms. The GIL is released;\n"
         "threads > 1 solves the T x P problems in parallel (results do not depend on threads). exact_pins: the pins\n"
@@ -720,4 +750,20 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("exact_pins") = false,
         py::arg("exact_max_iterations") = 5000
     );
+
+    // test access to the SNV row loss of fastppm-CN and to the beta-binomial of the piecewise-linear solver
+    m.def("_snv_row_loss", &CopyNumberADMM::snv_row_loss,
+          "The SNV loss of one row at p = y / hat c (deriv 0, 1, 2: value, first, second derivative) with precision s\n"
+          "(+inf: binomial or read-error loss), error rate e and tangent point tau. For tests.",
+          py::arg("p"), py::arg("v"), py::arg("d"), py::arg("s"), py::arg("e") = 0.0, py::arg("tau") = 0.0, py::arg("deriv") = 0);
+    m.def("_snv_row_prox_bb", &CopyNumberADMM::snv_row_prox_bb,
+          "argmin_p L(p) + r/2 (p - w)^2 of a beta-binomial row. For tests.",
+          py::arg("r"), py::arg("w"), py::arg("v"), py::arg("d"), py::arg("s"), py::arg("e") = 0.0, py::arg("tau") = 0.0);
+    m.def("_snv_row_h_bb", &CopyNumberADMM::snv_row_h_bb,
+          "h_i(beta) of a beta-binomial row: min of L(y) - beta y over [ylo, yhi] (tau > 0) or [0, c]. For tests.",
+          py::arg("beta"), py::arg("c"), py::arg("v"), py::arg("d"), py::arg("s"), py::arg("e") = 0.0, py::arg("tau") = 0.0,
+          py::arg("ylo") = 0.0, py::arg("yhi") = 0.0);
+    m.def("_func_beta_binom_llh", &PiecewiseLinearSolver::FuncBetaBinomLlh,
+          "FuncBetaBinomLlh(precision, var, ref, x) of Solvers/PiecewiseLinear/Func.h. For tests.",
+          py::arg("precision"), py::arg("var"), py::arg("ref"), py::arg("x"));
 }

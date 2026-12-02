@@ -291,6 +291,293 @@ static void err_prox_fast(int n, const double* r, const double* w, const double*
         return val(std::clamp(p, plo, phi));
     }
 
+    // The beta-binomial loss (Instance::precision s, finite; with the read-error rate e and tangent point tau of the
+    // row, both 0 by default). In the scaled variable p = y / hat c, with a = 1 - 2 e and the variant probability
+    // t1 = e + a p, t2 = 1 - t1 = e + a (1 - p):
+    //   L(p) = B_v(t1) + B_{d-v}(t2) + C,
+    //   B_n(t) = -[lnGamma(s t + n) - lnGamma(s t)] + n log s = -n log t - E(s t, n),
+    //   C = lnGamma(s + d) - lnGamma(s) - d log s = E(s, d),
+    // with E(x, n) = lnGamma(x + n) - lnGamma(x) - n log x (-> 0 as x -> inf). B_v(t1) + B_{d-v}(t2) is
+    // FuncBetaBinomLlh(s, v, d - v, t1) (PiecewiseLinear/Func.h) plus d log s, and L is minus the beta-binomial log
+    // pmf of v given d with mean t1 and precision s, plus log binom(d, v): the binomial loss -v log t1 - (d - v) log t2
+    // has the same constant, and L = that binomial loss + E(s, d) - E(s t1, v) - E(s t2, d - v), which tends to it as
+    // s -> inf. With psi the digamma and psi' the trigamma function,
+    //   B_n'(t) = -s [psi(s t + n) - psi(s t)] < 0,  B_n''(t) = s^2 [psi'(s t) - psi'(s t + n)] > 0
+    // (psi' is decreasing), so each B_n is convex and decreasing, and
+    //   L'(p) = a [B_v'(t1) - B_{d-v}'(t2)],  L''(p) = a^2 [B_v''(t1) + B_{d-v}''(t2)].
+    // With tau > 0 each B_n is continued below tau by its tangent at tau (as -log in the read-error loss): L is finite,
+    // convex and C^1 on R, B_n'' is 0 below tau, and L' lies in [a B_v'(tau), -a B_{d-v}'(tau)]. With tau = 0 (and
+    // e = 0) the domain is p in [0, 1] as for the binomial loss (+inf outside, and at an end with reads on its side).
+    // The differences E(x, n), psi(x + n) - psi(x) and psi'(x) - psi'(x + n) (n real, n >= 0) are computed from n
+    // itself, not from the rounded x + n: by the recurrence Gamma(x + 1) = x Gamma(x) up to x >= 12, then by the
+    // asymptotic series, whose leading term is a log1p of n / x and whose other terms are differences
+    // x^-k - (x + n)^-k = n sum_{j=1..k} x^-j (x + n)^-(k+1-j) (bb_powdiff). Each is then accurate to a few rounding
+    // errors relative to its own size, also for n far below one ulp of x. The value of L is a sum of such terms of
+    // opposite signs (E(s, d) - E(s t1, v) - E(s t2, d - v) next to the binomial loss), so its absolute error is a few
+    // rounding errors of the largest of them (about 1e-11 at d = 25000 and s = 0.3).
+    constexpr double kBBAsym = 12.0;
+
+    // T[k] = (x^-k - y^-k) / n = sum_{j=1..k} u^j w^(k+1-j) for y = x + n, u = 1/x, w = 1/y, k = 1..K (bb_powdiff:
+    // the increment n enters exactly); T_1 = u w, T_{k+1} = w (T_k + u^(k+1))
+    template <int K>
+    inline void bb_powdiff(double x, double n, double (&T)[K + 1]) {
+        const double u = 1.0 / x, w = 1.0 / (x + n);
+        double up = u;
+        T[1] = u * w;
+        for (int k = 1; k < K; ++k) {
+            up *= u;
+            T[k + 1] = w * (T[k] + up);
+        }
+    }
+
+    // E(x, n) = lnGamma(x + n) - lnGamma(x) - n log x, x > 0, n >= 0
+    double lgamma_excess(double x, double n) {
+        if (n == 0.0) return 0.0;
+        double acc = 0.0;
+        if (x < kBBAsym) {
+            const double m = std::ceil(kBBAsym - x);
+            acc = n * std::log1p(m / x);
+            for (int j = 0; j < static_cast<int>(m); ++j) acc -= std::log1p(n / (x + j));
+            x += m;
+        }
+        // Stirling: lnGamma(z) = (z - 1/2) log z - z + log(2 pi) / 2 + S(z),
+        // S(z) = z^-1 / 12 - z^-3 / 360 + z^-5 / 1260 - z^-7 / 1680 + z^-9 / 1188
+        double T[10];
+        bb_powdiff<9>(x, n, T);
+        const double dS = T[1] / 12.0 - T[3] / 360.0 + T[5] / 1260.0 - T[7] / 1680.0 + T[9] / 1188.0;  // (S(x) - S(x + n)) / n
+        return acc + (x + n - 0.5) * std::log1p(n / x) - n - n * dS;
+    }
+
+    // psi(x + n) - psi(x), x > 0, n >= 0
+    double digamma_diff(double x, double n) {
+        if (n == 0.0) return 0.0;
+        double acc = 0.0;
+        if (x < kBBAsym) {
+            const int m = static_cast<int>(std::ceil(kBBAsym - x));
+            for (int j = 0; j < m; ++j) acc += n / ((x + j) * (x + n + j));
+            x += m;
+        }
+        // psi(z) = log z - 1/(2 z) - R(z), R(z) = z^-2 / 12 - z^-4 / 120 + z^-6 / 252 - z^-8 / 240 + z^-10 / 132
+        double T[11];
+        bb_powdiff<10>(x, n, T);
+        const double dR = T[2] / 12.0 - T[4] / 120.0 + T[6] / 252.0 - T[8] / 240.0 + T[10] / 132.0;  // (R(x) - R(x + n)) / n
+        return acc + std::log1p(n / x) + n * (0.5 * T[1] + dR);
+    }
+
+    // psi'(x) - psi'(x + n), x > 0, n >= 0
+    double trigamma_diff(double x, double n) {
+        if (n == 0.0) return 0.0;
+        double acc = 0.0;
+        if (x < kBBAsym) {
+            const int m = static_cast<int>(std::ceil(kBBAsym - x));
+            for (int j = 0; j < m; ++j) {
+                const double a = x + j, b = x + n + j;
+                acc += n * (a + b) / (a * a * b * b);
+            }
+            x += m;
+        }
+        // psi'(z) = z^-1 + z^-2 / 2 + z^-3 / 6 - z^-5 / 30 + z^-7 / 42 - z^-9 / 30 + 5 z^-11 / 66
+        double T[12];
+        bb_powdiff<11>(x, n, T);
+        return acc + n * (T[1] + 0.5 * T[2] + T[3] / 6.0 - T[5] / 30.0 + T[7] / 42.0 - T[9] / 30.0 + 5.0 * T[11] / 66.0);
+    }
+
+    // B_n(t), continued below tau > 0 by its tangent; tau = 0: +inf for t <= 0 (n > 0)
+    double bb_term(double t, double n, double s, double tau) {
+        if (n == 0.0) return 0.0;
+        if (t >= tau && t > 0.0) return -n * std::log(t) - lgamma_excess(s * t, n);
+        if (!(tau > 0.0)) return INF;
+        return -n * std::log(tau) - lgamma_excess(s * tau, n) - s * digamma_diff(s * tau, n) * (t - tau);
+    }
+
+    // B_n'(t) (constant below tau > 0; -inf at t <= 0 with tau = 0)
+    double bb_dterm(double t, double n, double s, double tau) {
+        if (n == 0.0) return 0.0;
+        const double x = std::max(t, tau);
+        if (!(x > 0.0)) return -INF;
+        return -s * digamma_diff(s * x, n);
+    }
+
+    // B_n''(t) (0 below tau; the one-sided value at the kink)
+    double bb_d2term(double t, double n, double s, double tau) {
+        if (n == 0.0 || !(t > tau) || !(t > 0.0)) return 0.0;
+        return s * s * trigamma_diff(s * t, n);
+    }
+
+    double bb_loss(double p, double v, double d, double s, double e, double tau) {
+        if (!(tau > 0.0) && (p < 0.0 || p > 1.0)) return INF;
+        const double a = 1.0 - 2.0 * e;
+        return bb_term(e + a * p, v, s, tau) + bb_term(e + a * (1.0 - p), d - v, s, tau) + lgamma_excess(s, d);
+    }
+
+    // dL/dp
+    double bb_dloss(double p, double v, double d, double s, double e, double tau) {
+        const double a = 1.0 - 2.0 * e;
+        return a * (bb_dterm(e + a * p, v, s, tau) - bb_dterm(e + a * (1.0 - p), d - v, s, tau));
+    }
+
+    // d^2L/dp^2
+    double bb_d2loss(double p, double v, double d, double s, double e, double tau) {
+        const double a = 1.0 - 2.0 * e;
+        return a * a * (bb_d2term(e + a * p, v, s, tau) + bb_d2term(e + a * (1.0 - p), d - v, s, tau));
+    }
+
+    // The root of a continuous nondecreasing g on [lo, hi], with g(lo) <= 0 <= g(hi) (an end may be where g is
+    // infinite), as {x, lo, hi, g(x)}: [lo, hi] still holds a root, so for f convex with f' = g on [lo, hi]
+    //   min f >= f(x) - |g(x)| (hi - lo)
+    // (f(x*) >= f(x) + g(x) (x* - x)): a certified lower bound whatever the stopping point. gd(x) returns (g, g').
+    // Safeguarded Newton: the sign of g shrinks the bracket at every iterate; a Newton step inside the bracket is
+    // taken, also onto an end not evaluated yet (where the root of a row in its tangent piece lies), and any other
+    // step (outside, or onto an evaluated end, which can cycle between two ends) is replaced by bisection, geometric
+    // when the bracket spans more than a factor 4 above 0 (rel) and at hi / 16 while lo is 0 (rel), so that a root
+    // near a singular end at 0 is reached in a number of steps logarithmic in its size. Starts from `start`, else from `guess`, if inside the
+    // bracket. Stops when a step or the bracket is at most tol = rtol |x| (rel: x is measured from a singular end)
+    // or rtol max(1, |x|); with `certify` it then probes x a few tolerances on the side of the root to close the
+    // bracket around it (the y-update needs no certificate). At most 300 iterations.
+    struct BBRoot { double x, lo, hi, g; };
+    constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+    template <class GD>
+    BBRoot bb_solve(const GD& gd, double lo, double hi, double start, double guess, bool rel, double rtol, bool certify) {
+        auto bisect = [&]() {
+            if (rel && lo == 0.0) return hi / 16.0;
+            if (rel && lo > 0.0 && hi > 4.0 * lo) return std::sqrt(lo) * std::sqrt(hi);
+            return 0.5 * (lo + hi);
+        };
+        double x = start > lo && start < hi ? start : guess > lo && guess < hi ? guess : bisect();
+        double g = 0.0, step = 0.0;
+        bool lo_seen = false, hi_seen = false;  // an end that is an evaluated iterate
+        // x becomes an end of the bracket at every evaluation, so the bound above holds at every exit
+        for (int it = 0;; ++it) {
+            const auto [gx, dg] = gd(x);
+            g = gx;
+            if (g > 0.0) { hi = x; hi_seen = true; } else if (g < 0.0) { lo = x; lo_seen = true; } else return {x, x, x, 0.0};
+            if (it == 300) break;
+            double next = x - g / dg;
+            if (!((next > lo && next < hi) || (next == lo && !lo_seen) || (next == hi && !hi_seen))) next = bisect();
+            const double tol = rtol * (rel ? std::abs(x) : std::max(1.0, std::abs(x)));
+            step = next - x;
+            if (std::abs(step) <= tol || hi - lo <= tol) break;
+            x = next;
+        }
+        // close the bracket: probe a few tolerances beyond x on the side of the root (a probe that does not cross
+        // the root becomes the new x)
+        if (!certify) return {x, lo, hi, g};
+        const double tol = rtol * (rel ? std::abs(x) : std::max(1.0, std::abs(x)));
+        for (double m : {4.0, 64.0}) {
+            if (hi - lo <= 8.0 * tol) break;
+            const double q = g > 0.0 ? x - m * std::max(std::abs(step), tol) : x + m * std::max(std::abs(step), tol);
+            if (!(q > lo && q < hi)) break;
+            const double gq = gd(q).first;
+            if (gq > 0.0) hi = q; else if (gq < 0.0) lo = q; else return {q, q, q, 0.0};
+            if ((gq > 0.0) != (g > 0.0)) break;
+            x = q;
+            g = gq;
+        }
+        return {x, lo, hi, g};
+    }
+
+    // (psi(x + n) - psi(x), psi'(x) - psi'(x + n)) together (the recurrence and the powers shared)
+    std::pair<double, double> digamma_trigamma_diff(double x, double n) {
+        if (n == 0.0) return {0.0, 0.0};
+        double acc1 = 0.0, acc2 = 0.0;
+        if (x < kBBAsym) {
+            const int m = static_cast<int>(std::ceil(kBBAsym - x));
+            for (int j = 0; j < m; ++j) {
+                const double a = x + j, b = x + n + j, q = n / (a * b);
+                acc1 += q;
+                acc2 += q * (a + b) / (a * b);
+            }
+            x += m;
+        }
+        double T[12];
+        bb_powdiff<11>(x, n, T);
+        const double dR = T[2] / 12.0 - T[4] / 120.0 + T[6] / 252.0 - T[8] / 240.0 + T[10] / 132.0;
+        return {acc1 + std::log1p(n / x) + n * (0.5 * T[1] + dR),
+                acc2 + n * (T[1] + 0.5 * T[2] + T[3] / 6.0 - T[5] / 30.0 + T[7] / 42.0 - T[9] / 30.0 + 5.0 * T[11] / 66.0)};
+    }
+
+    // (B_n'(t), B_n''(t)) together, as bb_dterm and bb_d2term
+    std::pair<double, double> bb_dterms(double t, double n, double s, double tau) {
+        if (n == 0.0) return {0.0, 0.0};
+        const double x = std::max(t, tau);
+        if (!(x > 0.0)) return {-INF, 0.0};
+        const auto [psi1, psi2] = digamma_trigamma_diff(s * x, n);
+        return {-s * psi1, t > tau ? s * s * psi2 : 0.0};
+    }
+
+    // B_v'(t1) - B_{d-v}'(t2) and B_v''(t1) + B_{d-v}''(t2) at t1 = e + a p, t2 = e + a (1 - p)
+    std::pair<double, double> bb_pair_derivs(double t1, double t2, double v, double d, double s, double tau) {
+        const auto [g1, h1] = bb_dterms(t1, v, s, tau);
+        const auto [g2, h2] = bb_dterms(t2, d - v, s, tau);
+        return {g1 - g2, h1 + h2};
+    }
+
+    // argmin over p of L(p) + r/2 (p - w)^2, the y-update of a beta-binomial row. tau > 0: over R, where the root of
+    // the derivative lies in [w + a B_{d-v}'(tau) / r, w - a B_v'(tau) / r]; tau = 0: over [0, 1], with the ends as
+    // binomial_prox treats them. `start`: the previous iterate (ignored unless inside the bracket).
+    double bb_prox(double r, double w, double v, double d, double s, double e, double tau, double start) {
+        const double a = 1.0 - 2.0 * e;
+        auto gd = [&](double p) {
+            const auto [g1, g2] = bb_pair_derivs(e + a * p, e + a * (1.0 - p), v, d, s, tau);
+            return std::make_pair(r * (p - w) + a * g1, r + a * a * g2);
+        };
+        if (tau > 0.0) {
+            if (d == 0) return w;
+            const double lo = w + a * bb_dterm(tau, d - v, s, tau) / r, hi = w - a * bb_dterm(tau, v, s, tau) / r;
+            if (!(hi > lo)) return lo;
+            return bb_solve(gd, lo, hi, start, w, false, 1e-14, false).x;
+        }
+        if (d == 0) return std::clamp(w, 0.0, 1.0);
+        if (v == 0 && -r * w + bb_dloss(0.0, v, d, s, e, tau) >= 0.0) return 0.0;
+        if (v == d && r * (1.0 - w) + bb_dloss(1.0, v, d, s, e, tau) <= 0.0) return 1.0;
+        return bb_solve(gd, 0.0, 1.0, start, w, false, 1e-14, false).x;
+    }
+
+    // h_i(beta) of a beta-binomial row: the minimum of L(y) - beta y over y in [ylo, yhi] (tau > 0, the range of E_i f
+    // on the feasible set, as in h_snv_err) or over [0, hat c] (tau = 0, as in h_snv). With b = beta hat c,
+    // f(p) = L(p) - b p is convex and f' = L' - b is continuous and nondecreasing: the minimizer is an end of the
+    // interval or the root of f' (no closed form), and the value returned is the certified lower bound of bb_solve,
+    // f(p) - |f'(p)| (hi - lo), so that d(beta) stays a lower bound whatever the accuracy of the root. With tau = 0 a
+    // root in (0, 1/2) is solved in p and one in [1/2, 1) in q = 1 - p, with t2 = q exactly (as h_snv computes z = c - y
+    // from its own equation), so that both singular ends are resolved in relative terms.
+    double h_snv_bb(double beta, double c, double v, double d, double s, double e, double tau, double ylo, double yhi) {
+        const double b = beta * c;
+        if (tau > 0.0) {
+            const double plo = ylo / c, phi = std::max(yhi / c, plo), a = 1.0 - 2.0 * e;
+            auto val = [&](double p) { return bb_loss(p, v, d, s, e, tau) - b * p; };
+            if (bb_dloss(plo, v, d, s, e, tau) - b >= 0.0) return val(plo);
+            if (bb_dloss(phi, v, d, s, e, tau) - b <= 0.0) return val(phi);
+            auto gd = [&](double p) {
+                const auto [g1, g2] = bb_pair_derivs(e + a * p, e + a * (1.0 - p), v, d, s, tau);
+                return std::make_pair(a * g1 - b, a * a * g2);
+            };
+            const BBRoot r = bb_solve(gd, plo, phi, kNaN, kNaN, false, 1e-15, true);
+            return val(r.x) - std::abs(r.g) * (r.hi - r.lo);
+        }
+        // tau = 0 (and e = 0): L = B_v(t1) + B_{d-v}(t2) + E(s, d) with t1 = p, t2 = 1 - p
+        const double C = lgamma_excess(s, d);
+        auto pair_loss = [&](double t1, double t2) { return bb_term(t1, v, s, 0.0) + bb_term(t2, d - v, s, 0.0) + C; };
+        if (bb_dloss(0.0, v, d, s, 0.0, 0.0) - b >= 0.0) return pair_loss(0.0, 1.0);
+        if (bb_dloss(1.0, v, d, s, 0.0, 0.0) - b <= 0.0) return pair_loss(1.0, 0.0) - b;
+        const double gmid = bb_dloss(0.5, v, d, s, 0.0, 0.0) - b;
+        if (gmid == 0.0) return pair_loss(0.5, 0.5) - 0.5 * b;
+        if (gmid > 0.0) {  // root in (0, 1/2): in p, f(p) = L - b p
+            auto gd = [&](double p) {
+                const auto [g1, g2] = bb_pair_derivs(p, 1.0 - p, v, d, s, 0.0);
+                return std::make_pair(g1 - b, g2);
+            };
+            const BBRoot r = bb_solve(gd, 0.0, 0.5, kNaN, kNaN, true, 1e-15, true);
+            return pair_loss(r.x, 1.0 - r.x) - b * r.x - std::abs(r.g) * (r.hi - r.lo);
+        }
+        // root in [1/2, 1): in q = 1 - p, f = L - b + b q, df/dq = -(L' - b)
+        auto gd = [&](double q) {
+            const auto [g1, g2] = bb_pair_derivs(1.0 - q, q, v, d, s, 0.0);
+            return std::make_pair(b - g1, g2);
+        };
+        const BBRoot r = bb_solve(gd, 0.0, 0.5, kNaN, kNaN, true, 1e-15, true);
+        return pair_loss(1.0 - r.x, r.x) - b + b * r.x - std::abs(r.g) * (r.hi - r.lo);
+    }
+
     // Euclidean projection onto the probability simplex (Duchi et al. 2008).
     void project_simplex(std::vector<double>& w) {
         std::vector<double> s(w);
@@ -431,6 +718,10 @@ struct PreparedSolver::Impl {
     // polytope, E_i f = sum_x u_x m_i(x)); a row has the extended loss iff its tangent point is positive
     bool any_err = false;
     std::vector<double> er, et, row_mlo, row_mhi;
+    // beta-binomial loss (Instance::precision): the precision s of every SNV row (+inf: the binomial or read-error
+    // loss above); a row has the beta-binomial loss iff its precision is finite
+    bool any_bb = false;
+    std::vector<double> sp;
 
     Impl(const Instance& in, const Options& opt);
     Result run(const std::vector<double>& pen_targets, const Options& opt);
@@ -474,6 +765,20 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
             er.clear();
             et.clear();
         }
+    }
+    if (!in.precision.empty()) {
+        const size_t nr = in.multiplicity.size();
+        if (in.precision.size() != 1 && in.precision.size() != nr)
+            throw std::invalid_argument("precision must have one entry or one per SNV row");
+        for (double s : in.precision)
+            if (!(s > 0.0)) throw std::invalid_argument("precision must be positive (+inf: the binomial loss)");
+        sp.resize(nr);
+        for (size_t i = 0; i < nr; ++i) {
+            sp[i] = in.precision[in.precision.size() == 1 ? 0 : i];
+            if (sp[i] > kMaxPrecision) sp[i] = INF;  // the binomial loss (Instance::precision)
+            any_bb = any_bb || std::isfinite(sp[i]);
+        }
+        if (!any_bb) sp.clear();
     }
 
     std::vector<std::vector<int>> children(k);
@@ -698,6 +1003,11 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     std::vector<double> ylo_e, yhi_e;
     if (any_err) { ylo_e = row_mlo; yhi_e = row_mhi; }
     auto is_err = [&](int i) { return any_err && et[i] > 0.0; };
+    // beta-binomial rows (a finite precision), with the row's rate and tangent point (0 without the read-error model)
+    auto is_bb = [&](int i) { return any_bb && std::isfinite(sp[i]); };
+    auto rate = [&](int i) { return any_err ? er[i] : 0.0; };
+    auto tpt = [&](int i) { return any_err ? et[i] : 0.0; };
+    auto bb_d = [&](int i, double p) { return bb_dloss(p, variant[i], total[i], sp[i], rate(i), tpt(i)); };
     if (exact) {
         std::vector<char> pinned(k, 0);
         for (size_t j = 0; j < pin_entry.size(); ++j)
@@ -786,7 +1096,8 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         E.multiply(f, Ef_buf);
         double L = 0.0;
         for (int i = 0; i < n; ++i)
-            L += is_err(i) ? err_loss(Ef_buf[i] / chat[i], variant[i], total[i], er[i], et[i])
+            L += is_bb(i)  ? bb_loss(Ef_buf[i] / chat[i], variant[i], total[i], sp[i], rate(i), tpt(i))
+               : is_err(i) ? err_loss(Ef_buf[i] / chat[i], variant[i], total[i], er[i], et[i])
                            : binomial_loss(Ef_buf[i] / chat[i], variant[i], total[i]);
         for (int r = n; r < rows; ++r) L += wrow[r - n] * (Ef_buf[r] - mu[r - n]) * (Ef_buf[r] - mu[r - n]);
         return L;
@@ -797,7 +1108,9 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     auto dual_value = [&](const std::vector<double>& beta) {
         double d = 0.0;
         for (int i = 0; i < n; ++i)
-            d += is_err(i) ? h_snv_err(beta[i], chat[i], variant[i], total[i], er[i], et[i], ylo_e[i], yhi_e[i])
+            d += is_bb(i)  ? h_snv_bb(beta[i], chat[i], variant[i], total[i], sp[i], rate(i), tpt(i),
+                                      is_err(i) ? ylo_e[i] : 0.0, is_err(i) ? yhi_e[i] : chat[i])
+               : is_err(i) ? h_snv_err(beta[i], chat[i], variant[i], total[i], er[i], et[i], ylo_e[i], yhi_e[i])
                            : h_snv(beta[i], chat[i], variant[i], total[i]);
         for (int s = 0; s < ell; ++s) {
             gs.assign(seg_start[s + 1] - seg_start[s], 0.0);
@@ -876,6 +1189,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         E.multiply(f, Ef_buf);
         for (int i = 0; i < n; ++i) {
             double y = Ef_buf[i];
+            if (is_bb(i)) { grow[i] = bb_d(i, y / chat[i]) / chat[i]; continue; }
             if (is_err(i)) { grow[i] = err_dloss(y / chat[i], variant[i], total[i], er[i], et[i]) / chat[i]; continue; }
             // a term without reads contributes nothing (avoids 0/0 when y_i = 0 or y_i = hat c_i)
             grow[i] = (variant[i] > 0 ? -variant[i] / y : 0.0) +
@@ -935,12 +1249,13 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     if (!opt.initial_usages.empty()) {
         // lambda = grad L(E f) / rho: the y-update is then at its fixed point y = E f
         for (int i = 0; i < n; ++i) {
+            if (is_bb(i) && is_err(i)) { lam[i] = bb_d(i, Ef[i] / chat[i]) / chat[i] / rho[i]; continue; }
             if (is_err(i)) { lam[i] = err_dloss(Ef[i] / chat[i], variant[i], total[i], er[i], et[i]) / chat[i] / rho[i]; continue; }
             // the VAF clipped to [1 / (2 (d + 1)), 1 - 1 / (2 (d + 1))], the resolution of the reads: a
             // clone whose starting usage is 0 would otherwise give a huge multiplier that ADMM cannot undo
             const double lo = 0.5 / (total[i] + 1.0);
             const double pi = std::min(std::max(Ef[i] / chat[i], lo), 1.0 - lo);
-            const double g = (-variant[i] / pi + (total[i] - variant[i]) / (1.0 - pi)) / chat[i];
+            const double g = (is_bb(i) ? bb_d(i, pi) : -variant[i] / pi + (total[i] - variant[i]) / (1.0 - pi)) / chat[i];
             lam[i] = g / rho[i];
         }
         for (int r = n; r < rows; ++r) lam[r] = 2.0 * wrow[r - n] * (Ef[r] - mu[r - n]) / rho[r];
@@ -990,7 +1305,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             if (!c) continue;
             const double pi = Ef[i] / chat[i];
             if (is_err(i)) {
-                lam[i] = err_dloss(pi, variant[i], total[i], er[i], et[i]) / chat[i] / rho[i];
+                lam[i] = (is_bb(i) ? bb_d(i, pi) : err_dloss(pi, variant[i], total[i], er[i], et[i])) / chat[i] / rho[i];
                 const_rows.push_back(i);
                 continue;
             }
@@ -1000,7 +1315,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
                 bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;
                 return bad;
             }
-            const double g = ((variant[i] > 0 ? -variant[i] / pi : 0.0) + (total[i] > variant[i] ? (total[i] - variant[i]) / (1.0 - pi) : 0.0)) / chat[i];
+            const double g = (is_bb(i) ? bb_d(i, pi) : (variant[i] > 0 ? -variant[i] / pi : 0.0) + (total[i] > variant[i] ? (total[i] - variant[i]) / (1.0 - pi) : 0.0)) / chat[i];
             lam[i] = g / rho[i];
             const_rows.push_back(i);
         }
@@ -1032,7 +1347,19 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     while (t < opt.max_iterations) {
         for (int r = 0; r < rows; ++r) z[r] = Ef[r] + lam[r];
         for (int i = 0; i < n; ++i) prox_w[i] = z[i] / chat[i];
-        if (any_err) {
+        if (any_bb) {
+            // beta-binomial rows by bb_prox from the previous value (the digamma evaluations do not vectorize, so
+            // there is no separate fast path: from a warm start the safeguarded Newton steps stop after a few
+            // steps); the others as below, row by row
+            if (opt.warm_prox && !any_err) binomial_prox_fast(n, prox_r.data(), prox_w.data(), prox_v.data(), prox_dv.data(), pprev.data(), prox_p.data(), prox_done.data());
+            if (opt.warm_prox && any_err) err_prox_fast(n, prox_r.data(), prox_w.data(), prox_v.data(), prox_dv.data(), er.data(), et.data(), pprev.data(), prox_p.data(), prox_done.data());
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            for (int i = 0; i < n; ++i) {
+                if (is_bb(i)) pprev[i] = bb_prox(prox_r[i], prox_w[i], variant[i], total[i], sp[i], rate(i), tpt(i), opt.warm_prox ? pprev[i] : nan);
+                else if (is_err(i)) pprev[i] = opt.warm_prox && prox_done[i] ? prox_p[i] : err_prox(prox_r[i], prox_w[i], variant[i], total[i], er[i], et[i], opt.warm_prox ? pprev[i] : nan);
+                else pprev[i] = opt.warm_prox && prox_done[i] ? prox_p[i] : binomial_prox(prox_r[i], prox_w[i], variant[i], total[i], opt.warm_prox ? pprev[i] : -1.0);
+            }
+        } else if (any_err) {
             // rows with the extended loss by their own prox; the others (tangent point 0) by the safeguarded binomial prox
             if (opt.warm_prox) err_prox_fast(n, prox_r.data(), prox_w.data(), prox_v.data(), prox_dv.data(), er.data(), et.data(), pprev.data(), prox_p.data(), prox_done.data());
             for (int i = 0; i < n; ++i) {
@@ -1225,6 +1552,30 @@ double PreparedSolver::setup_ms() const { return impl->setup_ms; }
 int PreparedSolver::num_penalty_targets() const { return static_cast<int>(impl->pen_row.size()); }
 Result PreparedSolver::run(const Options& options) { return impl->run(impl->init_targets, options); }
 Result PreparedSolver::run(const std::vector<double>& penalty_targets, const Options& options) { return impl->run(penalty_targets, options); }
+
+double snv_row_loss(double p, double v, double d, double s, double e, double tau, int deriv) {
+    if (s <= kMaxPrecision) {
+        if (deriv == 0) return bb_loss(p, v, d, s, e, tau);
+        if (deriv == 1) return bb_dloss(p, v, d, s, e, tau);
+        return bb_d2loss(p, v, d, s, e, tau);
+    }
+    if (tau > 0.0) {
+        if (deriv == 0) return err_loss(p, v, d, e, tau);
+        if (deriv == 1) return err_dloss(p, v, d, e, tau);
+        return err_d2loss(p, v, d, e, tau);
+    }
+    if (deriv == 0) return binomial_loss(p, v, d);
+    if (deriv == 1) return (v > 0 ? -v / p : 0.0) + (d > v ? (d - v) / (1.0 - p) : 0.0);
+    return (v > 0 ? v / (p * p) : 0.0) + (d > v ? (d - v) / ((1.0 - p) * (1.0 - p)) : 0.0);
+}
+
+double snv_row_prox_bb(double r, double w, double v, double d, double s, double e, double tau) {
+    return bb_prox(r, w, v, d, s, e, tau, std::numeric_limits<double>::quiet_NaN());
+}
+
+double snv_row_h_bb(double beta, double c, double v, double d, double s, double e, double tau, double ylo, double yhi) {
+    return h_snv_bb(beta, c, v, d, s, e, tau, ylo, yhi);
+}
 
 Result solve(const Instance& instance, const Options& options) {
     auto start = std::chrono::high_resolution_clock::now();
