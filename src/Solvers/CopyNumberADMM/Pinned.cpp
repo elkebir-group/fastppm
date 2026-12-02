@@ -24,8 +24,9 @@ namespace {
         Built b;
         b.used.assign(k, 0);
         std::vector<int> rows;
+        auto weight = [&](int r) { return t.row_weight.empty() ? 1.0 : t.row_weight[t.row_weight.size() == 1 ? 0 : r]; };
         for (int r = 0; r < n; ++r)
-            if (t.total[static_cast<size_t>(r) * P + p] > 0) rows.push_back(r);
+            if (t.total[static_cast<size_t>(r) * P + p] > 0 && weight(r) > 0.0) rows.push_back(r);  // weight 0: reads 0, 0
         for (int r : rows) {
             const int* m = t.multiplicity.data() + static_cast<size_t>(r) * k;
             if (m[0] != 0) b.used[0] = 1;
@@ -67,6 +68,10 @@ namespace {
             in.state_fractions[0].emplace_back(t.mu_states[s].first, t.mu_states[s].second, t.mu[s * P + p]);
         in.mean_copy_number = {t.mean_copy_number[p]};
         in.segment_weight = {t.weight};
+        if (!t.row_weight.empty()) {
+            in.row_weight.resize(rows.size());
+            for (size_t i = 0; i < rows.size(); ++i) in.row_weight[i] = weight(rows[i]);
+        }
         if (t.error_rate > 0.0) in.error_rate = {t.error_rate};
         if (!t.precision.empty()) {
             const double s = t.precision[t.precision.size() == 1 ? 0 : p];
@@ -101,6 +106,10 @@ namespace {
             throw std::invalid_argument("pinned tree: precision must have one entry or one per sample");
         for (double s : t.precision)
             if (!(s > 0.0)) throw std::invalid_argument("pinned tree: precision must be positive (+inf: the binomial loss)");
+        if (!t.row_weight.empty() && t.row_weight.size() != 1 && static_cast<int>(t.row_weight.size()) != n)
+            throw std::invalid_argument("pinned tree: row_weight must have one entry or one per row");
+        for (double w : t.row_weight)
+            if (!(w >= 0.0) || !std::isfinite(w)) throw std::invalid_argument("pinned tree: row_weight must be finite and nonnegative");
     }
 }
 

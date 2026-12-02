@@ -59,6 +59,18 @@ namespace CopyNumberADMM {
         // A precision above kMaxPrecision is +inf (the two losses then agree to rounding wherever s p and s (1 - p)
         // are far above d; above it s^2 in the second derivative would overflow).
         std::vector<double> precision;
+        // the weight of each SNV row, e.g. the responsibility of the (SNV, profile) pair it holds (default empty: 1 on
+        // every SNV row). The SNV term of the loss is the sum over rows i of row_weight[i] L_i(y_i), L_i the row's
+        // binomial, read-error or beta-binomial loss above. One entry: the weight of every SNV row; n entries: one per
+        // SNV row; finite and >= 0. Weight 1 keeps the row's loss bit-identical. For the binomial and read-error
+        // losses a row of weight rw = row_weight[i] has rw L(y; v, d) = L(y; rw v, rw d) (both are linear in v and
+        // d - v), so it is solved as the row with the reads rw v, rw d; the beta-binomial loss is not linear in the
+        // reads, and its row keeps v, d and carries rw (loss, gradient, y-update and lower-bound term of rw L).
+        // A row of weight 0 stays in the instance with loss 0: it is the row with the reads 0, 0 (bit for bit, also
+        // for a beta-binomial row). Its domain is that of any row of the same loss (0 <= y_i <= hat c with tangent
+        // point 0, all of R otherwise), so the problem is continuous in the weight at 0; the row still enters E (a
+        // clone it alone distinguishes from its parent stays valid) and the exact-pin check of a VAF above 1.
+        std::vector<double> row_weight;
     };
     constexpr double kMaxPrecision = 1e100;
 

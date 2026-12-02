@@ -12,7 +12,9 @@
  * A PinnedTree holds one segment under one segment tree for all P samples. For sample p the solved instance is
  * built as follows (this mirrors decifercn.build.segment_instance and expand_frequencies, so the instance is the
  * same one and the result is bit-identical to a regress_copy_number call per sample):
- *   - rows r with total[r, p] > 0 are kept;
+ *   - rows r with total[r, p] > 0 and a positive row_weight are kept, with their row_weight (a row of weight 0 is the
+ *     row with the reads 0, 0, as in regress_copy_number, and a row without reads is dropped here; a dropped row
+ *     loses its domain 0 <= y <= hat c, which regress_copy_number keeps for a row of weight 0 or total 0);
  *   - node x is used if a kept row has m(x) != m(parent(x)) (the root: m(0) != 0), if its state differs from its
  *     parent's, if it is the root, or if it is a pinned node (when pin_weight > 0); unused nodes are contracted
  *     (their children attach to the nearest used ancestor), the kept nodes keep their order;
@@ -37,6 +39,11 @@ namespace CopyNumberADMM {
         // Instance::precision of every SNV row of sample p: empty (+inf, the binomial or read-error loss), one value
         // for every sample, or P values (one per sample); +inf entries keep the loss of that sample
         std::vector<double> precision;
+        // Instance::row_weight: empty (1 on every row), one value for every row, or n values (one per row, the same
+        // in every sample); a row of weight 0 has the reads 0, 0 and is dropped like a row with total 0. A dropped row
+        // (weight 0 or total 0) loses its domain here (0 <= y <= hat c with tangent point 0 no longer constrains the
+        // frequencies), while regress_copy_number keeps the domain of such a row
+        std::vector<double> row_weight;
     };
 
     struct PinnedResult {

@@ -722,6 +722,15 @@ struct PreparedSolver::Impl {
     // loss above); a row has the beta-binomial loss iff its precision is finite
     bool any_bb = false;
     std::vector<double> sp;
+    // row weights (Instance::row_weight): rw[i], the weight of SNV row i (the responsibility it carries), empty if
+    // every weight is 1. A binomial or read-error row has its reads scaled to rw v, rw d at the preparation
+    // (rw L(y; v, d) = L(y; rw v, rw d)). A beta-binomial row of positive weight keeps v, d and carries rw[i]: its loss
+    // and gradient are rw L, rw L', its y-update is that of L with r / rw and its lower-bound term is rw h_i(beta / rw).
+    // A beta-binomial row of weight 0 gets the reads 0, 0 and rw[i] = 1: its loss is then 0 on its domain, as for a
+    // binomial row of weight 0, whose scaled reads are 0, 0. No row is removed, and the domain does not depend on the
+    // weight (0 <= y <= hat c with tangent point 0, all of R otherwise).
+    bool any_rw = false;
+    std::vector<double> rw;
 
     Impl(const Instance& in, const Options& opt);
     Result run(const std::vector<double>& pen_targets, const Options& opt);
@@ -780,6 +789,26 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
         }
         if (!any_bb) sp.clear();
     }
+    if (!in.row_weight.empty()) {
+        const size_t nr = in.multiplicity.size();
+        if (in.row_weight.size() != 1 && in.row_weight.size() != nr)
+            throw std::invalid_argument("row_weight must have one entry or one per SNV row");
+        rw.resize(nr);
+        for (size_t i = 0; i < nr; ++i) {
+            rw[i] = in.row_weight[in.row_weight.size() == 1 ? 0 : i];
+            if (!(rw[i] >= 0.0) || !std::isfinite(rw[i])) throw std::invalid_argument("row_weight must be finite and nonnegative");
+            any_rw = any_rw || rw[i] != 1.0;
+        }
+        if (!any_rw) rw.clear();
+        for (size_t i = 0; i < rw.size(); ++i) {
+            if (any_bb && std::isfinite(sp[i])) {  // beta-binomial: carries the weight; weight 0: no reads, loss 0
+                if (rw[i] == 0.0) { variant[i] = total[i] = 0.0; rw[i] = 1.0; }
+                continue;
+            }
+            variant[i] *= rw[i];
+            total[i] *= rw[i];
+        }
+    }
 
     std::vector<std::vector<int>> children(k);
     for (int v = 0; v < k; ++v) {
@@ -811,8 +840,9 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
             present = present || in.multiplicity[i][v] != 0;
         }
         // An SNV with multiplicity 0 in every clone has VAF 0, so variant reads make the loss infinite
-        // (Definition 1(ii) excludes it); fail instead of iterating on an infeasible instance.
-        if (!present && in.variant[i] > 0.0)
+        // (Definition 1(ii) excludes it); fail instead of iterating on an infeasible instance. (The reads after the row
+        // weight: a row of weight 0 has none.)
+        if (!present && variant[i] > 0.0)
             throw std::invalid_argument("SNV row " + std::to_string(i) + " has multiplicity 0 in every clone but " +
                                         std::to_string(in.variant[i]) + " variant reads");
         push_row(row);
@@ -885,6 +915,10 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     // row): unclamped, such a row has curvature of order d^2, the largest rho and the damping
     // sigma of its clones follow it, and the penalty is not invariant to the scale of the reads.
     // A diagonal penalty R is ADMM on the rescaled constraint R^(1/2)(y, g) = R^(1/2) E f.
+    // A row of weight rw (Instance::row_weight) has rw times this curvature (the Hessian of rw L_i is rw times that of
+    // L_i): d is replaced by rw d, p is unchanged. Binomial and read-error rows get it from their scaled reads, so that
+    // they are the rows with the reads rw v, rw d exactly; beta-binomial rows (unscaled reads) by the factor. A row of
+    // weight 0 has no reads and takes the curvature of a row without reads (d = 1, p = 1/2), so its penalty is positive.
     std::vector<double> row_abs(rows, 0.0);
     sigma.assign(k, 0.0);
     for (int r = 0; r < rows; ++r) {
@@ -893,9 +927,10 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
     std::vector<double> curv(rows);
     for (int i = 0; i < n; ++i) {
         constexpr double kPMin = 0.05;
-        double p = in.total[i] > 0.0 ? in.variant[i] / in.total[i] : 0.5;
+        const double cw = any_rw && any_bb && std::isfinite(sp[i]) ? rw[i] : 1.0;
+        double p = total[i] > 0.0 ? variant[i] / total[i] : 0.5;
         p = std::min(std::max(p, kPMin), 1.0 - kPMin);
-        curv[i] = (in.total[i] > 0.0 ? in.total[i] : 1.0) / (chat[i] * chat[i] * p * (1.0 - p));
+        curv[i] = (total[i] > 0.0 ? cw * total[i] : 1.0) / (chat[i] * chat[i] * p * (1.0 - p));
     }
     for (int r = n; r < rows; ++r) curv[r] = 2.0 * wrow[r - n];
     kappa = opt.kappa < 0.0 ? predicted_kappa(E, curv, row_abs, root) : opt.kappa;
@@ -985,6 +1020,9 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
         prox_v[i] = variant[i];
         prox_dv[i] = total[i] - variant[i];
     }
+    // a beta-binomial row of weight rw > 0: argmin_p rw L(p) + r/2 (p - w)^2 = argmin_p L(p) + (r / rw)/2 (p - w)^2
+    if (any_rw && any_bb)
+        for (int i = 0; i < n; ++i) if (std::isfinite(sp[i])) prox_r[i] /= rw[i];
     setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
 }
 
@@ -1007,7 +1045,9 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     auto is_bb = [&](int i) { return any_bb && std::isfinite(sp[i]); };
     auto rate = [&](int i) { return any_err ? er[i] : 0.0; };
     auto tpt = [&](int i) { return any_err ? et[i] : 0.0; };
-    auto bb_d = [&](int i, double p) { return bb_dloss(p, variant[i], total[i], sp[i], rate(i), tpt(i)); };
+    // the weight of a beta-binomial row (1 without row weights; the other rows carry theirs in their scaled reads)
+    auto bbw = [&](int i) { return any_rw ? rw[i] : 1.0; };
+    auto bb_d = [&](int i, double p) { return bbw(i) * bb_dloss(p, variant[i], total[i], sp[i], rate(i), tpt(i)); };
     if (exact) {
         std::vector<char> pinned(k, 0);
         for (size_t j = 0; j < pin_entry.size(); ++j)
@@ -1096,7 +1136,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         E.multiply(f, Ef_buf);
         double L = 0.0;
         for (int i = 0; i < n; ++i)
-            L += is_bb(i)  ? bb_loss(Ef_buf[i] / chat[i], variant[i], total[i], sp[i], rate(i), tpt(i))
+            L += is_bb(i)  ? bbw(i) * bb_loss(Ef_buf[i] / chat[i], variant[i], total[i], sp[i], rate(i), tpt(i))
                : is_err(i) ? err_loss(Ef_buf[i] / chat[i], variant[i], total[i], er[i], et[i])
                            : binomial_loss(Ef_buf[i] / chat[i], variant[i], total[i]);
         for (int r = n; r < rows; ++r) L += wrow[r - n] * (Ef_buf[r] - mu[r - n]) * (Ef_buf[r] - mu[r - n]);
@@ -1108,8 +1148,9 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     auto dual_value = [&](const std::vector<double>& beta) {
         double d = 0.0;
         for (int i = 0; i < n; ++i)
-            d += is_bb(i)  ? h_snv_bb(beta[i], chat[i], variant[i], total[i], sp[i], rate(i), tpt(i),
-                                      is_err(i) ? ylo_e[i] : 0.0, is_err(i) ? yhi_e[i] : chat[i])
+            // row weight rw > 0: min_y rw L(y) - beta y = rw min_y [L(y) - (beta / rw) y] = rw h_i(beta / rw)
+            d += is_bb(i)  ? bbw(i) * h_snv_bb(beta[i] / bbw(i), chat[i], variant[i], total[i], sp[i], rate(i), tpt(i),
+                                               is_err(i) ? ylo_e[i] : 0.0, is_err(i) ? yhi_e[i] : chat[i])
                : is_err(i) ? h_snv_err(beta[i], chat[i], variant[i], total[i], er[i], et[i], ylo_e[i], yhi_e[i])
                            : h_snv(beta[i], chat[i], variant[i], total[i]);
         for (int s = 0; s < ell; ++s) {
