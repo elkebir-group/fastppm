@@ -1269,8 +1269,11 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         // Every SNV row ranges over an interval on the pinned polytope: with P_i(x) the sum of e_iv over the
         // ancestors-or-self v of x, E_i f = sum_x u_x P_i(x), and the usages of a component sum to its mass, so
         // E_i f lies in [sum_c m_c min_{x in c} P_i(x), sum_c m_c max_{x in c} P_i(x)]. If that interval misses
-        // the VAFs of finite loss (variant reads and E_i f <= 0 throughout, or reference reads and E_i f >=
-        // hat c_i throughout), the loss is infinite at every point that keeps the pins: the pins are infeasible.
+        // the VAFs of finite loss (variant reads and E_i f <= 0 throughout, reference reads and E_i f >= hat c_i
+        // throughout, or E_i f > hat c_i throughout with any reads: binomial_loss is +inf at a VAF above 1 also on
+        // a row without reference reads, where no log term sees it), the loss is infinite at every point that keeps
+        // the pins: the pins are infeasible. The last test compares the VAF ylo / hat c_i with 1 as binomial_loss
+        // and the constant-row test below do, without slack: a VAF of exactly 1 is feasible, any excess is not.
         // (This covers the constant rows below; rows that are each finite somewhere but not all at one point
         // are not detected here: ADMM then ends with an infinite loss and converged false.)
         for (int i = 0; i < n; ++i) {
@@ -1290,7 +1293,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
                 yhi_e[i] = yhi;
                 continue;
             }
-            if ((variant[i] > 0 && !(yhi > 0.0)) || (total[i] > variant[i] && !(ylo < chat[i]))) {
+            if ((variant[i] > 0 && !(yhi > 0.0)) || (total[i] > variant[i] && !(ylo < chat[i])) || ylo / chat[i] > 1.0) {
                 Result bad;
                 bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
                 bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;
@@ -1309,7 +1312,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
                 const_rows.push_back(i);
                 continue;
             }
-            if ((variant[i] > 0 && !(pi > 0.0)) || (total[i] > variant[i] && !(pi < 1.0))) {
+            if ((variant[i] > 0 && !(pi > 0.0)) || (total[i] > variant[i] && !(pi < 1.0)) || pi > 1.0) {  // as binomial_loss
                 Result bad;
                 bad.loss = INF; bad.lower_bound = -INF; bad.iterations = 0; bad.anderson_accepted = bad.anderson_rejected = 0;
                 bad.kappa = kappa; bad.converged = false; bad.pins_infeasible = true; bad.runtime_ms = 0.0;

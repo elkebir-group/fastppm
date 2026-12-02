@@ -46,7 +46,8 @@ namespace CopyNumberADMM {
         std::vector<int> iterations;       // T x P
         std::vector<int> converged;        // T x P
         std::vector<int> kept;             // T x P, number of nodes passed to the solver
-        std::vector<int> fallback;         // T x P, exact pins only: 1 if solved with the penalty instead
+        std::vector<int> fallback;         // T x P, exact pins only: 0 exact solve kept; solved with the penalty
+                                           // instead: 1 exact run not converged, 2 pins infeasible (pins_infeasible)
         std::vector<double> exact_loss, exact_lower_bound;  // T x P, exact pins only: of the exact run
         std::vector<int> exact_iterations;                  // T x P, exact pins only: of the exact run
         double run_ms = 0.0;               // wall of the whole batch
@@ -61,7 +62,8 @@ namespace CopyNumberADMM {
                               bool exact_pins = false, int exact_max_iterations = 5000);
     // exact_pins: solve each problem with the pins as hard constraints (Options::exact_pins; pin_weight > 0 is
     // then only the flag that pins exist); if the pins are infeasible or the solve does not converge within
-    // exact_max_iterations, that problem is solved with the penalty as without exact_pins (fallback = 1).
+    // exact_max_iterations, that problem is solved with the penalty as without exact_pins (fallback 2 if the exact run
+    // reported pins_infeasible, 1 if it did not converge).
 }
 
 #endif

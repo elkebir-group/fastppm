@@ -92,9 +92,11 @@ namespace CopyNumberADMM {
         // simplices, one per component of the tree cut above the pinned nodes; the f-update projects onto it
         // component by component and the lower bound minimizes over it. If the pins are infeasible (a pinned
         // node's target below the sum of its pinned descendants' next to it), or if some SNV row has an infinite
-        // loss at every point that keeps them (its E_i f confined to <= 0 with variant reads, or to >= hat c_i with
-        // reference reads), run returns at once with pins_infeasible set (a row with a positive error_threshold has a
-        // finite loss everywhere and never makes the pins infeasible). Fixed when the solver is prepared.
+        // loss at every point that keeps them (its E_i f confined to <= 0 with variant reads, to >= hat c_i with
+        // reference reads, or above hat c_i with any reads: a VAF above 1 is outside the domain of the binomial loss
+        // also on a row without reference reads), run returns at once with pins_infeasible set (a row with a positive
+        // error_threshold has a finite loss everywhere and never makes the pins infeasible). Fixed when the solver is
+        // prepared.
         bool exact_pins = false;
     };
 
