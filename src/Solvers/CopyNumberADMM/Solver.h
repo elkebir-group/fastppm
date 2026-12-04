@@ -9,8 +9,9 @@
 /*
  * fastppm-CN: linearized ADMM (Algorithm 1 of the fastppm-CN paper) for
  * copy-number-aware clonal regression with the binomial loss on SNVs (or, per
- * row, the read-error or beta-binomial loss: Instance::error_rate, precision) and
- * the squared loss on copy-number state fractions.
+ * row, the read-error or beta-binomial loss: Instance::error_rate, precision),
+ * the squared loss on copy-number state fractions and optional squared-loss rows
+ * (Instance::node_penalty, Instance::quad_rows).
  *
  * Clones are 0..k-1. Equation numbers refer to the paper.
  */
@@ -71,6 +72,22 @@ namespace CopyNumberADMM {
         // point 0, all of R otherwise), so the problem is continuous in the weight at 0; the row still enters E (a
         // clone it alone distinguishes from its parent stays valid) and the exact-pin check of a VAF above 1.
         std::vector<double> row_weight;
+        // optional squared-loss rows on arbitrary rows of E: sum_j w_j (y_j - t_j)^2 with y_j = sum_v m_j(v) u_v, listed
+        // as (m_j, t_j, w_j): m_j has one value per clone (u-space coefficients, the convention of the SNV
+        // multiplicities, so the row of E is m_j(v) - m_j(parent(v)), and node_penalty's f_v is the row with m_j = 1 on
+        // the subtree of v), t_j finite and w_j finite and >= 0 (no factor 1/2, as node_penalty). Like the rows of
+        // node_penalty they have no constraint set: a closed-form y-update, the lower-bound term
+        // min_y w (y - t)^2 - beta y = -beta t - beta^2 / (4 w), curvature 2 w for kappa, a finite loss everywhere (no
+        // effect on the dilution, and never a cause of infeasible exact pins). Unlike node_penalty they stay rows with
+        // exact_pins, and their targets are fixed when the solver is prepared. A row of weight 0 has loss 0 and is
+        // dropped: it does not enter E (a clone that only it distinguishes from its parent is rejected, as any clone
+        // without rows).
+        struct QuadRow {
+            std::vector<double> m;
+            double target = 0.0;
+            double weight = 0.0;
+        };
+        std::vector<QuadRow> quad_rows;
     };
     constexpr double kMaxPrecision = 1e100;
 
@@ -107,8 +124,8 @@ namespace CopyNumberADMM {
         // loss at every point that keeps them (its E_i f confined to <= 0 with variant reads, to >= hat c_i with
         // reference reads, or above hat c_i with any reads: a VAF above 1 is outside the domain of the binomial loss
         // also on a row without reference reads), run returns at once with pins_infeasible set (a row with a positive
-        // error_threshold has a finite loss everywhere and never makes the pins infeasible). Fixed when the solver is
-        // prepared.
+        // error_threshold has a finite loss everywhere and never makes the pins infeasible; nor does a row of
+        // Instance::quad_rows, which stays a squared-loss row). Fixed when the solver is prepared.
         bool exact_pins = false;
     };
 
@@ -131,7 +148,8 @@ namespace CopyNumberADMM {
      * damping sigma and the tree solver of the f-update. Built once from an Instance and the options
      * rho and kappa (which fix the penalties); `run` then performs the iterations. The structure of
      * instance.node_penalty (nodes and weights) is fixed here; its targets are the default targets
-     * of run and may be replaced at every run. A run uses every other field of its Options (eps,
+     * of run and may be replaced at every run; instance.quad_rows (targets included) is fixed here. A run uses
+     * every other field of its Options (eps,
      * initial_usages, ...); rho and kappa of the Options passed to run are ignored.
      * A PreparedSolver is not thread-safe (run changes its scratch state); use one per thread.
      */

@@ -19,6 +19,8 @@
  *     parent's, if it is the root, or if it is a pinned node (when pin_weight > 0); unused nodes are contracted
  *     (their children attach to the nearest used ancestor), the kept nodes keep their order;
  *   - one segment (all rows in segment 0) with state fractions mu[., p], mean copy number chat[p], weight w;
+ *   - the quad rows j with quad_weight[j, p] > 0, as Instance::quad_rows (m over the kept nodes, quad_target[j, p],
+ *     quad_weight[j, p]); they mark used nodes like the kept SNV rows;
  *   - node_penalty (pinned node c, target[c, p], pin_weight) for c = 0..K-1, in that order.
  * The frequency of a contracted node is the sum of its children's (children in increasing order).
  */
@@ -44,6 +46,12 @@ namespace CopyNumberADMM {
         // (weight 0 or total 0) loses its domain here (0 <= y <= hat c with tangent point 0 no longer constrains the
         // frequencies), while regress_copy_number keeps the domain of such a row
         std::vector<double> row_weight;
+        // Instance::quad_rows: nq rows with per-node values quad_multiplicity (nq x k, row-major), targets quad_target
+        // and weights quad_weight (nq x P each, row-major; weights finite and >= 0). In sample p a row of positive
+        // weight is kept (after the SNV rows' segment, in order) and marks its nodes as used as an SNV row does (m(x) !=
+        // m(parent(x)), the root: m(0) != 0); a row of weight 0 in p is dropped (as regress_copy_number drops it).
+        int nq = 0;
+        std::vector<double> quad_multiplicity, quad_target, quad_weight;
     };
 
     struct PinnedResult {

@@ -33,6 +33,15 @@ namespace {
             for (int x = 1; x < k; ++x)
                 if (m[x] != m[t.parent[x]]) b.used[x] = 1;
         }
+        std::vector<int> qrows;  // quad rows of positive weight in sample p (weight 0: loss 0, dropped)
+        for (int j = 0; j < t.nq; ++j)
+            if (t.quad_weight[static_cast<size_t>(j) * P + p] > 0.0) qrows.push_back(j);
+        for (int j : qrows) {
+            const double* m = t.quad_multiplicity.data() + static_cast<size_t>(j) * k;
+            if (m[0] != 0.0) b.used[0] = 1;
+            for (int x = 1; x < k; ++x)
+                if (m[x] != m[t.parent[x]]) b.used[x] = 1;
+        }
         b.used[0] = 1;
         for (int x = 1; x < k; ++x)
             if (t.states[x] != t.states[t.parent[x]]) b.used[x] = 1;
@@ -77,6 +86,15 @@ namespace {
             const double s = t.precision[t.precision.size() == 1 ? 0 : p];
             if (std::isfinite(s)) in.precision = {s};
         }
+        for (int j : qrows) {
+            const double* m = t.quad_multiplicity.data() + static_cast<size_t>(j) * k;
+            Instance::QuadRow q;
+            q.m.resize(kk);
+            for (int i = 0; i < kk; ++i) q.m[i] = m[b.kept[i]];
+            q.target = t.quad_target[static_cast<size_t>(j) * P + p];
+            q.weight = t.quad_weight[static_cast<size_t>(j) * P + p];
+            in.quad_rows.push_back(std::move(q));
+        }
         if (pin_weight > 0)
             for (size_t c = 0; c < t.pin_nodes.size(); ++c)
                 in.node_penalty.emplace_back(pos[t.pin_nodes[c]], targets[c * P + p], pin_weight);
@@ -110,6 +128,14 @@ namespace {
             throw std::invalid_argument("pinned tree: row_weight must have one entry or one per row");
         for (double w : t.row_weight)
             if (!(w >= 0.0) || !std::isfinite(w)) throw std::invalid_argument("pinned tree: row_weight must be finite and nonnegative");
+        if (t.nq < 0 || t.quad_multiplicity.size() != static_cast<size_t>(t.nq) * k ||
+            t.quad_target.size() != static_cast<size_t>(t.nq) * P || t.quad_weight.size() != static_cast<size_t>(t.nq) * P)
+            throw std::invalid_argument("pinned tree: quad_multiplicity must be nq x k, quad_target and quad_weight nq x P");
+        for (size_t i = 0; i < t.quad_weight.size(); ++i)
+            if (!(t.quad_weight[i] >= 0.0) || !std::isfinite(t.quad_weight[i]) || !std::isfinite(t.quad_target[i]))
+                throw std::invalid_argument("pinned tree: quad_weight must be finite and nonnegative, quad_target finite");
+        for (double x : t.quad_multiplicity)
+            if (!std::isfinite(x)) throw std::invalid_argument("pinned tree: quad_multiplicity must be finite");
     }
 }
 

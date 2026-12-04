@@ -297,6 +297,21 @@ static std::vector<double> row_weights(const py::handle& h) {
     return h.cast<std::vector<double>>();
 }
 
+// Instance::quad_rows from None (empty) or a sequence of (m, target, weight), m a sequence (or 1-d array) with one value
+// per clone.
+static std::vector<CopyNumberADMM::Instance::QuadRow> quad_rows_of(const py::handle& h) {
+    std::vector<CopyNumberADMM::Instance::QuadRow> out;
+    if (h.is_none()) return out;
+    for (const auto& item : h.cast<std::vector<std::tuple<std::vector<double>, double, double>>>()) {
+        CopyNumberADMM::Instance::QuadRow q;
+        q.m = std::get<0>(item);
+        q.target = std::get<1>(item);
+        q.weight = std::get<2>(item);
+        out.push_back(std::move(q));
+    }
+    return out;
+}
+
 py::dict regress_copy_number(
     const std::vector<int>& parent,
     const std::vector<std::vector<std::pair<int, int>>>& states,
@@ -324,7 +339,8 @@ py::dict regress_copy_number(
     const py::object& error_rate,
     const py::object& error_threshold,
     const py::object& precision,
-    const py::object& row_weight
+    const py::object& row_weight,
+    const py::object& quad_rows
 ) {
     // SNV inputs are NumPy arrays (lists are converted): one copy instead of a conversion per element
     if (multiplicity.ndim() != 2 || multiplicity.shape(1) != static_cast<py::ssize_t>(parent.size()))
@@ -350,7 +366,8 @@ py::dict regress_copy_number(
                                       mean_copy_number.value_or(std::vector<double>()),
                                       segment_weight.value_or(std::vector<double>()), node_penalty,
                                       error_rates(error_rate), error_rates(error_threshold), precisions(precision),
-                                      row_weights(row_weight)};
+                                      row_weights(row_weight), {}};
+    instance.quad_rows = quad_rows_of(quad_rows);
     CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, verbose, anderson_memory, anderson_reg, warm_prox, {}};
     if (initial_usages) options.initial_usages = *initial_usages;
     options.exact_pins = exact_pins;
@@ -418,6 +435,7 @@ CopyNumberADMM::Instance instance_from_dict(const py::dict& d) {
     if (d.contains("error_threshold")) inst.error_threshold = error_rates(d["error_threshold"]);
     if (d.contains("precision")) inst.precision = precisions(d["precision"]);
     if (d.contains("row_weight")) inst.row_weight = row_weights(d["row_weight"]);
+    if (d.contains("quad_rows")) inst.quad_rows = quad_rows_of(d["quad_rows"]);
     return inst;
 }
 }
@@ -557,6 +575,13 @@ py::dict regress_copy_number_pinned(
         if (d.contains("error_rate") && !d["error_rate"].is_none()) t.error_rate = d["error_rate"].cast<double>();
         if (d.contains("precision")) t.precision = precisions(d["precision"]);
         if (d.contains("row_weight")) t.row_weight = row_weights(d["row_weight"]);
+        if (d.contains("quad_multiplicity") && !d["quad_multiplicity"].is_none()) {
+            py::ssize_t nq = -1;
+            t.quad_multiplicity = rows_of<double>(d["quad_multiplicity"], nq, k, "quad_multiplicity");
+            t.quad_target = rows_of<double>(d["quad_target"], nq, P, "quad_target");
+            t.quad_weight = rows_of<double>(d["quad_weight"], nq, P, "quad_weight");
+            t.nq = static_cast<int>(nq);
+        }
         (void)K;
     }
     std::vector<std::vector<double>> u0;
@@ -669,7 +694,11 @@ PYBIND11_MODULE(fastppm, m) {
         "row_weight (None: 1): the weight (>= 0) of each SNV row, e.g. the responsibility it carries, a number for every\n"
         "row or one per row; the SNV term of the loss is the sum over rows of row_weight[i] L_i(y_i) for every SNV loss\n"
         "above (Instance::row_weight). A row of weight 0 has loss 0 and keeps its domain (it is the row with reads 0, 0);\n"
-        "weight 1 keeps the row's loss bit-identical.",
+        "weight 1 keeps the row's loss bit-identical.\n"
+        "quad_rows (None: none): squared-loss rows on arbitrary rows of E, a list of (m, target, weight) with m one value\n"
+        "per clone, adding sum_j weight_j (y_j - target_j)^2 with y_j = sum_v m_j(v) u_v (m in the convention of the SNV\n"
+        "multiplicities; no factor 1/2, as node_penalty); weight finite and >= 0 (0: loss 0, the row is dropped), target\n"
+        "finite. They stay rows with exact_pins and never make the pins infeasible (Instance::quad_rows).",
         py::arg("parent"),
         py::arg("states"),
         py::arg("multiplicity"),
@@ -696,14 +725,16 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("error_rate") = py::none(),
         py::arg("error_threshold") = py::none(),
         py::arg("precision") = py::none(),
-        py::arg("row_weight") = py::none()
+        py::arg("row_weight") = py::none(),
+        py::arg("quad_rows") = py::none()
     );
 
     m.def(
         "regress_copy_number_consensus", &regress_copy_number_consensus,
         "Consensus ADMM over per-segment fastppm-CN solves for one sample (see Solvers/CopyNumberADMM/Consensus.h).\n"
         "instances: one dict per segment with the keys parent, states, multiplicity, segment, variant, total,\n"
-        "state_fractions (optional mean_copy_number, segment_weight, error_rate, error_threshold, precision, row_weight); node_of[s][c] is the node of cluster c in\n"
+        "state_fractions (optional mean_copy_number, segment_weight, error_rate, error_threshold, precision, row_weight,\n"
+        "quad_rows); node_of[s][c] is the node of cluster c in\n"
         "segment s. init_instances/init_nodes: unpenalized instances for the initialization and, per segment and\n"
         "cluster, the nodes whose frequencies sum to f_c (default: instances and node_of). z0 (K), u0 (S x K) and\n"
         "usages0 (per segment) warm start; max_iter caps the outer iterations. Results do not depend on threads.",
@@ -744,7 +775,9 @@ PYBIND11_MODULE(fastppm, m) {
         "pin_nodes (K,) and optionally error_rate (a number, see regress_copy_number) and precision (a number or one\n"
         "per sample, P; +inf: the binomial loss; see regress_copy_number) and row_weight (a number or one per row, n, the\n"
         "same in every sample; a row of weight 0 is the row with reads 0, 0, dropped like a row with total 0; a dropped row,\n"
-        "of weight 0 or total 0, loses its domain here, while regress_copy_number keeps the domain of such a row). targets is (K, P). initial_usages: optional list with, per tree, None or a (k, P) array of\n"
+        "of weight 0 or total 0, loses its domain here, while regress_copy_number keeps the domain of such a row) and\n"
+        "quad_multiplicity (nq, k), quad_target and quad_weight (nq, P): the quad rows of regress_copy_number, per sample\n"
+        "(a row of weight 0 in sample p is dropped there; a kept one marks its nodes as used, as an SNV row). targets is (K, P). initial_usages: optional list with, per tree, None or a (k, P) array of\n"
         "usages to warm start from. Returns frequencies and usages (lists of (k, P) arrays over all nodes; usages\n"
         "0 on contracted nodes), loss, iterations, converged, kept (T, P), run_ms, solve_ms. The GIL is released;\n"
         "threads > 1 solves the T x P problems in parallel (results do not depend on threads). exact_pins: the pins\n"

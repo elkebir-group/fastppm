@@ -889,6 +889,21 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
         mu.push_back(t);
         pen_w.push_back(w);
     }
+    // Squared-loss rows on arbitrary rows of E (Instance::quad_rows), after the node-penalty rows: the row
+    // m(v) - m(parent(v)), loss w (y - t)^2, handled as the node-penalty rows by every step (rows pen_start..rows-1).
+    // They stay rows with exact pins; rows with w = 0 carry no loss and are dropped.
+    for (const auto& q : in.quad_rows) {
+        if (static_cast<int>(q.m.size()) != k) throw std::invalid_argument("quad_rows: m must have one value per clone");
+        for (double x : q.m)
+            if (!std::isfinite(x)) throw std::invalid_argument("quad_rows: m must be finite");
+        if (!(q.weight >= 0.0) || !std::isfinite(q.weight) || !std::isfinite(q.target))
+            throw std::invalid_argument("quad_rows: weight must be finite and nonnegative, target finite");
+        if (q.weight == 0.0) continue;
+        for (int v = 0; v < k; ++v) row[v] = q.m[v] - (in.parent[v] < 0 ? 0.0 : q.m[in.parent[v]]);
+        push_row(row);
+        mu.push_back(q.target);
+        pen_w.push_back(q.weight);
+    }
     if (!in.mean_copy_number.empty()) chat_seg = in.mean_copy_number;
     chat.resize(n);
     for (int i = 0; i < n; ++i) {
@@ -1162,7 +1177,8 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
                 d += wrow[r - n] * (g - mu[r - n]) * (g - mu[r - n]) - beta[r] * g;
             }
         }
-        // penalty rows: min over y of w (y - t)^2 - beta y = -beta t - beta^2 / (4 w)
+        // node-penalty and quad rows: min over y of w (y - t)^2 - beta y = -beta t - beta^2 / (4 w) (w > 0: rows of
+        // weight 0 are dropped)
         for (int r = pen_start; r < rows; ++r) d += -beta[r] * mu[r - n] - beta[r] * beta[r] / (4.0 * wrow[r - n]);
         ET.multiply(beta, psi);
         double best = INF;
@@ -1426,7 +1442,7 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
             project_simplex(w);
             for (int r = seg_start[s]; r < seg_start[s + 1]; ++r) yg[r] = w[r - seg_start[s]];
         }
-        // penalty rows: argmin w (y - t)^2 + rho/2 (y - z)^2
+        // node-penalty and quad rows: argmin w (y - t)^2 + rho/2 (y - z)^2
         for (int r = pen_start; r < rows; ++r) yg[r] = (2.0 * wrow[r - n] * mu[r - n] + rho[r] * z[r]) / (2.0 * wrow[r - n] + rho[r]);
         // over-relaxation: (y, g) is replaced by alpha (y, g) + (1 - alpha) E f in the f- and lambda-updates
         if (opt.alpha != 1.0) {
