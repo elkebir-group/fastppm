@@ -88,6 +88,22 @@ namespace CopyNumberADMM {
             double weight = 0.0;
         };
         std::vector<QuadRow> quad_rows;
+        // optional, one entry per SNV row: the number of SNVs the row sums (a row whose reads are the sums of
+        // several SNVs with the same segment and multiplicities: the same loss, as a function of f, as those SNVs'
+        // rows). Empty: 1 for every row. Used only by the warm start's clip of the VAF (see Options::initial_usages),
+        // so that it has the resolution of one SNV's reads, d_i / n_i, as for the unmerged rows.
+        std::vector<double> row_snvs;
+    };
+
+    // The state of the ADMM iterations, to continue a run (Options::initial_state, Result::state). Only the start
+    // of a run changes with it: the problem, its optimum and the certificate do not.
+    struct WarmState {
+        std::vector<double> frequencies;  // the iterate f (k entries; not the diluted f of the result); empty: none
+        // the multipliers, unscaled (beta_j = rho_j lambda_j, so a state carries over to other penalties), one per row
+        // of E in its order: SNV rows, then the state rows (segments in order, C_s sorted), then the penalty rows.
+        // A NaN entry (or a missing one at the end) starts that row's multiplier as without a state.
+        std::vector<double> multipliers;
+        std::vector<double> prox;         // per SNV row, y_i / hat c_i of its last y-update (start of the next); NaN: none
     };
     constexpr double kMaxPrecision = 1e100;
 
@@ -127,6 +143,12 @@ namespace CopyNumberADMM {
         // error_threshold has a finite loss everywhere and never makes the pins infeasible; nor does a row of
         // Instance::quad_rows, which stays a squared-loss row). Fixed when the solver is prepared.
         bool exact_pins = false;
+        // warm start from the state of an earlier run on an instance with the same tree (frequencies) and rows matched
+        // entry by entry (multipliers, prox; entries may be NaN). With frequencies, they replace initial_usages as the
+        // start of f; every multiplier not given starts as with initial_usages (the gradient of its row's loss at E f
+        // over rho). Ignored with exact_pins.
+        WarmState initial_state;
+        bool return_state = false;  // fill Result::state with the state at the end of the run
     };
 
     struct Result {
@@ -141,6 +163,7 @@ namespace CopyNumberADMM {
         double runtime_ms;                // of the run (solve: setup included)
         double setup_ms = 0.0;            // of the preparation (solve only)
         bool pins_infeasible = false;     // exact_pins only: the pins admit no feasible frequencies
+        WarmState state;                  // with Options::return_state: the state at the end (to continue from)
     };
 
     /*

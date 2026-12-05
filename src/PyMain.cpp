@@ -340,7 +340,10 @@ py::dict regress_copy_number(
     const py::object& error_threshold,
     const py::object& precision,
     const py::object& row_weight,
-    const py::object& quad_rows
+    const py::object& quad_rows,
+    const std::optional<std::vector<double>>& row_snvs,
+    const std::optional<py::dict>& initial_state,
+    bool return_state
 ) {
     // SNV inputs are NumPy arrays (lists are converted): one copy instead of a conversion per element
     if (multiplicity.ndim() != 2 || multiplicity.shape(1) != static_cast<py::ssize_t>(parent.size()))
@@ -371,6 +374,14 @@ py::dict regress_copy_number(
     CopyNumberADMM::Options options{rho, kappa, eps, max_iterations, check_every, polish_steps, alpha, verbose, anderson_memory, anderson_reg, warm_prox, {}};
     if (initial_usages) options.initial_usages = *initial_usages;
     options.exact_pins = exact_pins;
+    if (row_snvs) instance.row_snvs = *row_snvs;
+    if (initial_state) {
+        const py::dict& st = *initial_state;
+        if (st.contains("frequencies") && !st["frequencies"].is_none()) options.initial_state.frequencies = st["frequencies"].cast<std::vector<double>>();
+        if (st.contains("multipliers") && !st["multipliers"].is_none()) options.initial_state.multipliers = st["multipliers"].cast<std::vector<double>>();
+        if (st.contains("prox") && !st["prox"].is_none()) options.initial_state.prox = st["prox"].cast<std::vector<double>>();
+    }
+    options.return_state = return_state;
     CopyNumberADMM::Result r;
     {
         py::gil_scoped_release release;  // independent solves can run on Python threads
@@ -391,6 +402,13 @@ py::dict regress_copy_number(
     result["runtime"] = r.runtime_ms;
     result["setup_ms"] = r.setup_ms;
     result["pins_infeasible"] = r.pins_infeasible;
+    if (return_state) {
+        py::dict st;
+        st["frequencies"] = r.state.frequencies;
+        st["multipliers"] = r.state.multipliers;
+        st["prox"] = r.state.prox;
+        result["state"] = st;
+    }
     return result;
 }
 
@@ -698,7 +716,10 @@ PYBIND11_MODULE(fastppm, m) {
         "quad_rows (None: none): squared-loss rows on arbitrary rows of E, a list of (m, target, weight) with m one value\n"
         "per clone, adding sum_j weight_j (y_j - target_j)^2 with y_j = sum_v m_j(v) u_v (m in the convention of the SNV\n"
         "multiplicities; no factor 1/2, as node_penalty); weight finite and >= 0 (0: loss 0, the row is dropped), target\n"
-        "finite. They stay rows with exact_pins and never make the pins infeasible (Instance::quad_rows).",
+        "finite. They stay rows with exact_pins and never make the pins infeasible (Instance::quad_rows).\n"
+        "row_snvs: per SNV row, the number of SNVs it sums (only the warm start's clip of\n"
+        "the VAF uses it). initial_state: dict(frequencies, multipliers, prox) of an earlier run with return_state\n"
+        "(result['state']; multipliers unscaled, NaN entries start as without a state), the start of this run.",
         py::arg("parent"),
         py::arg("states"),
         py::arg("multiplicity"),
@@ -726,7 +747,10 @@ PYBIND11_MODULE(fastppm, m) {
         py::arg("error_threshold") = py::none(),
         py::arg("precision") = py::none(),
         py::arg("row_weight") = py::none(),
-        py::arg("quad_rows") = py::none()
+        py::arg("quad_rows") = py::none(),
+        py::arg("row_snvs") = std::nullopt,
+        py::arg("initial_state") = std::nullopt,
+        py::arg("return_state") = false
     );
 
     m.def(

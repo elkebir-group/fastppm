@@ -682,6 +682,7 @@ struct PreparedSolver::Impl {
     int k = 0, n = 0, ell = 0, root = -1, rows = 0, pen_start = 0;
     std::vector<int> parent, preorder, seg_start;
     std::vector<double> variant, total;
+    std::vector<double> clip_depth;  // per SNV row: the depth of the warm start's VAF clip, total / row_snvs
     Sparse E, ET;
     std::vector<double> mu;        // mu_{s,(a,b)} in row order, then the penalty targets
     std::vector<double> wrow;      // state rows, then penalty rows
@@ -808,6 +809,12 @@ PreparedSolver::Impl::Impl(const Instance& in, const Options& opt) {
             variant[i] *= rw[i];
             total[i] *= rw[i];
         }
+    }
+    if (!in.row_snvs.empty() && static_cast<int>(in.row_snvs.size()) != n) throw std::invalid_argument("row_snvs must have one entry per SNV row");
+    clip_depth = total;
+    for (int i = 0; i < static_cast<int>(in.row_snvs.size()); ++i) {
+        if (!(in.row_snvs[i] >= 1.0)) throw std::invalid_argument("row_snvs must be at least 1");
+        clip_depth[i] = total[i] / in.row_snvs[i];
     }
 
     std::vector<std::vector<int>> children(k);
@@ -1301,21 +1308,35 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
         for (double& x : u0) x /= sum;
         f = f_from_u(u0);
     }
+    // warm start from the state of an earlier run (not with exact pins)
+    const WarmState& ws = opt.initial_state;
+    const bool has_state = !exact && (!ws.frequencies.empty() || !ws.multipliers.empty() || !ws.prox.empty());
+    if (has_state && !ws.frequencies.empty()) {
+        if (static_cast<int>(ws.frequencies.size()) != k) throw std::invalid_argument("initial_state: frequencies must have one entry per clone");
+        f = ws.frequencies;
+    }
+    if (has_state && static_cast<int>(ws.multipliers.size()) > rows) throw std::invalid_argument("initial_state: more multipliers than rows");
+    if (has_state && static_cast<int>(ws.prox.size()) > n) throw std::invalid_argument("initial_state: more prox entries than SNV rows");
     if (exact) { std::vector<double> fp; project_pinned(f, fp); f = fp; }
     E.multiply(f, Ef);
-    if (!opt.initial_usages.empty()) {
+    if (!opt.initial_usages.empty() || has_state) {
         // lambda = grad L(E f) / rho: the y-update is then at its fixed point y = E f
         for (int i = 0; i < n; ++i) {
             if (is_bb(i) && is_err(i)) { lam[i] = bb_d(i, Ef[i] / chat[i]) / chat[i] / rho[i]; continue; }
             if (is_err(i)) { lam[i] = err_dloss(Ef[i] / chat[i], variant[i], total[i], er[i], et[i]) / chat[i] / rho[i]; continue; }
             // the VAF clipped to [1 / (2 (d + 1)), 1 - 1 / (2 (d + 1))], the resolution of the reads: a
             // clone whose starting usage is 0 would otherwise give a huge multiplier that ADMM cannot undo
-            const double lo = 0.5 / (total[i] + 1.0);
+            // (d: the reads of one SNV, total / row_snvs for a row that sums several)
+            const double lo = 0.5 / (clip_depth[i] + 1.0);
             const double pi = std::min(std::max(Ef[i] / chat[i], lo), 1.0 - lo);
             const double g = (is_bb(i) ? bb_d(i, pi) : -variant[i] / pi + (total[i] - variant[i]) / (1.0 - pi)) / chat[i];
             lam[i] = g / rho[i];
         }
         for (int r = n; r < rows; ++r) lam[r] = 2.0 * wrow[r - n] * (Ef[r] - mu[r - n]) / rho[r];
+    }
+    if (has_state) {
+        for (size_t r = 0; r < ws.multipliers.size(); ++r)
+            if (std::isfinite(ws.multipliers[r])) lam[r] = ws.multipliers[r] / rho[r];
     }
     // exact pins: an SNV row whose nodes all have fixed frequencies (pinned, the root, or in a component of mass
     // 0) has a constant E f. Its y stays at E f and its multiplier at the gradient there (the optimal ones), so
@@ -1390,6 +1411,10 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
     std::vector<double> pprev(n, -1.0);  // previous y_i / hat c_i, the start of the next y-update
     if (any_err)  // rows with the extended loss: no previous value is NaN (any real p is a valid start)
         for (int i = 0; i < n; ++i) if (et[i] > 0.0) pprev[i] = std::numeric_limits<double>::quiet_NaN();
+    if (has_state) {
+        for (size_t i = 0; i < ws.prox.size(); ++i)
+            if (ws.prox[i] > 0.0 && ws.prox[i] < 1.0) pprev[i] = ws.prox[i];
+    }
     // the y-update in the variable p = y / hat c: argmin binomial_loss(p) + r/2 (p - w)^2 with
     // r = rho hat c^2 and w = z / hat c; r, v and d - v are fixed, w changes every iteration
     std::vector<double> prox_w(n), prox_p(n);
@@ -1595,6 +1620,12 @@ Result PreparedSolver::Impl::run(const std::vector<double>& pen_targets, const O
 
     res.frequencies = fd;
     res.usages = u_from_f(fd);
+    if (opt.return_state) {  // the iterate the next iteration would start from
+        res.state.frequencies = f;
+        res.state.multipliers.resize(rows);
+        for (int r = 0; r < rows; ++r) res.state.multipliers[r] = rho[r] * lam[r];
+        res.state.prox = pprev;
+    }
     res.loss = L;
     res.lower_bound = d;
     res.iterations = t;
